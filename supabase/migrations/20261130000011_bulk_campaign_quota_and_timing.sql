@@ -104,7 +104,7 @@ CREATE POLICY "sender_quota_state_select"
   ON public.sender_quota_state FOR SELECT
   TO authenticated
   USING (
-    EXISTS (SELECT 1 FROM public.admin_users WHERE user_id = auth.uid())
+    (SELECT public.is_admin((SELECT auth.uid())))
   );
 
 DROP POLICY IF EXISTS "sender_quota_state_write" ON public.sender_quota_state;
@@ -112,11 +112,13 @@ CREATE POLICY "sender_quota_state_write"
   ON public.sender_quota_state FOR ALL
   TO authenticated
   USING (
-    EXISTS (SELECT 1 FROM public.admin_users WHERE user_id = auth.uid())
+    (SELECT public.is_admin((SELECT auth.uid())))
   )
   WITH CHECK (
-    EXISTS (SELECT 1 FROM public.admin_users WHERE user_id = auth.uid())
+    (SELECT public.is_admin((SELECT auth.uid())))
   );
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.sender_quota_state TO service_role, authenticated;
 
 -- ------------------------------------------------------------------------------
 -- 4. KEEP CAMPAIGN COUNTERS (INCLUDING CANCELLED & UNKNOWN) CONSISTENT
@@ -318,5 +320,8 @@ BEGIN
   );
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.claim_next_queue_recipient(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.claim_next_queue_recipient(TEXT) TO service_role;
 
 COMMIT;
