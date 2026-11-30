@@ -221,14 +221,19 @@ export const SendingQueueView: React.FC = () => {
     loadQueueData(queueSyncVersion > 0);
   }, [loadQueueData, queueSyncVersion]);
 
-  // Poll when viewing Sending Queue (3s during active dispatches, 10s when idle)
+  // Poll when viewing Sending Queue (3s during active dispatches, 10s when idle, 15s backoff on transient failure/429)
   const hasActiveQueueWork = campaigns.some(c =>
     ['running', 'queued', 'needs_review', 'paused_daily_limit'].includes(c.status)
   );
   useEffect(() => {
     if (!user?.id || !isDeviceOnline) return;
     if (syncStatus !== 'synced' && syncStatus !== 'failed') return;
-    const intervalMs = hasActiveQueueWork || isAutoDispatching || worker?.healthy ? 3000 : 10000;
+    const intervalMs =
+      syncStatus === 'failed'
+        ? 15000
+        : hasActiveQueueWork || isAutoDispatching || worker?.healthy
+        ? 3000
+        : 10000;
     const timer = setInterval(() => {
       loadQueueData(true);
     }, intervalMs);
@@ -786,8 +791,8 @@ export const SendingQueueView: React.FC = () => {
         </div>
       )}
 
-      {/* 3. Campaign Selector Tabs & 4. Active Campaign Dispatch Monitor (synced or cached while device offline) */}
-      {!loading && (syncStatus === 'synced' || (!isDeviceOnline && campaigns.length > 0)) && (
+      {/* 3. Campaign Selector Tabs & 4. Active Campaign Dispatch Monitor (synced or cached while device offline / temporary rate-limit) */}
+      {!loading && (syncStatus === 'synced' || ((syncStatus === 'failed' || !isDeviceOnline) && campaigns.length > 0)) && (
         <>
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-1">
             <div className="flex flex-wrap items-center gap-2 overflow-x-auto">

@@ -17,9 +17,16 @@ export const emailRateLimiter = rateLimit({
 
 export const apiRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 300, // Limit each IP to 300 requests per 15 minutes
+  max: 1000, // Generous ceiling for UI navigation/filters across multi-hour campaign runs
   standardHeaders: true,
   legacyHeaders: false,
+  // Exempt read-only live queue polling, health, and session checks so monitoring long bulk runs never triggers HTTP 429
+  skip: (req) =>
+    req.method === 'GET' &&
+    (req.path === '/health' ||
+      req.path === '/system/status' ||
+      req.path === '/auth/session' ||
+      req.path.startsWith('/queue')),
   message: (req) => ({
     success: false,
     error: {
