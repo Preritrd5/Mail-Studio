@@ -394,6 +394,14 @@ await runTest('8. Daily quota error (550 5.4.5) pauses campaign cleanly & blocks
   assert.equal(completedRevision.campaign.status, 'completed');
   assert.equal(completedRevision.campaign.sent_count, 4);
   assert.equal(completedRevision.campaign.pending_count, 0);
+
+  // Verify measured smtp_duration_ms recorded on sent email_attempts rows and null preserved on outcome_unknown
+  const revAttempts = testClient._store.email_attempts.filter((a) => a.campaign_id === cloned.id);
+  assert.equal(revAttempts.length, 4);
+  for (const att of revAttempts) {
+    assert.equal(typeof att.smtp_duration_ms, 'number');
+    assert.ok(att.smtp_duration_ms >= 0);
+  }
 });
 
 // 9. Global worker lock exclusivity & crash recovery -> outcome_unknown
@@ -448,6 +456,95 @@ await runTest('10. PWA manifest icons exist and Service Worker excludes API/auth
   assert.ok(swSource.includes('/api/'), 'sw.js must explicitly bypass /api/ routes');
   assert.ok(swSource.includes('url.origin !== self.location.origin'), 'sw.js must explicitly bypass external origins like Supabase');
   assert.ok(swSource.includes("request.method !== 'GET'"), 'sw.js must only inspect GET requests');
+});
+
+// 11. Individual email smtp_duration_ms tracking & NULL preservation on outcome_unknown
+await runTest('11. Individual email persists smtp_duration_ms on sent and NULL on outcome_unknown timeout', async () => {
+  setSmtpTransporter({
+    sendMail: async (mailOptions) => {
+      await new Promise((r) => setTimeout(r, 15));
+      return { messageId: '<ind-timing-1@test>', accepted: [mailOptions.to], rejected: [], response: '250 OK' };
+    },
+  });
+
+  const okRes = await executeSendIndividualEmail({
+    recipient_email: 'timing.sent@example.com',
+    recipient_name: 'Timing Sent',
+    subject: 'Timing Individual Test',
+    html_content: '<p>Hello Timing Sent</p>',
+    idempotency_key: 'ind-timing-sent-1',
+  });
+  assert.equal(okRes.statusCode, 200);
+  const sentAtt = testClient._store.email_attempts.find((a) => a.id === okRes.body.data.attempt_id);
+  assert.equal(typeof sentAtt.smtp_duration_ms, 'number');
+  assert.ok(sentAtt.smtp_duration_ms >= 0);
+
+  setSmtpTransporter({
+    sendMail: async () => {
+      const timeoutErr = new Error('Connection timeout waiting for socket response');
+      timeoutErr.code = 'ETIMEDOUT';
+      throw timeoutErr;
+    },
+  });
+
+  const dropRes = await executeSendIndividualEmail({
+    recipient_email: 'timing.drop@example.com',
+    recipient_name: 'Timing Drop',
+    subject: 'Timing Timeout Test',
+    html_content: '<p>Hello Timing Drop</p>',
+    idempotency_key: 'ind-timing-drop-1',
+  });
+  assert.equal(dropRes.statusCode, 504);
+  const dropAtt = testClient._store.email_attempts.find((a) => a.id === dropRes.body.data.attempt_id);
+  assert.equal(dropAtt.status, 'outcome_unknown');
+  assert.equal(dropAtt.smtp_duration_ms ?? null, null, 'Interrupted outcome_unknown attempt must preserve NULL smtp_duration_ms');
+});
+
+// 12. Repeated PostgreSQL 42703 loop prevention via capability cache fallback
+await runTest('12. 42703 missing-column error triggers single fallback & caches capability across repeated polls', async () => {
+  let selectWithTimingCount = 0;
+  let fallbackSelectCount = 0;
+
+  const baseFrom = testClient.from.bind(testClient);
+  const spyClient = {
+    ...testClient,
+    from(table) {
+      const builder = baseFrom(table);
+      if (table !== 'email_attempts') return builder;
+      const origSelect = builder.select.bind(builder);
+      builder.select = (spec, opts) => {
+        if (typeof spec === 'string' && spec.includes('smtp_duration_ms')) {
+          selectWithTimingCount++;
+          const q = origSelect(spec, opts);
+          q.then = (resolve) =>
+            resolve({
+              data: null,
+              error: { code: '42703', message: 'column email_attempts.smtp_duration_ms does not exist' },
+            });
+          return q;
+        }
+        fallbackSelectCount++;
+        return origSelect(spec, opts);
+      };
+      return builder;
+    },
+  };
+
+  setTestSupabaseClient(spyClient);
+  try {
+    const first = await queueRepository.getCampaignPerformanceMetrics(campaign591Id);
+    assert.equal(first.completed_attempts, 591);
+
+    for (let i = 0; i < 6; i++) {
+      const next = await queueRepository.getCampaignPerformanceMetrics(campaign591Id);
+      assert.equal(next.completed_attempts, 591);
+    }
+
+    assert.equal(selectWithTimingCount, 1, 'Should probe missing column only once before caching fallback');
+    assert.equal(fallbackSelectCount, 7, 'All 7 polls should safely serve fallback count without repeating 42703');
+  } finally {
+    setTestSupabaseClient(testClient);
+  }
 });
 
 setSmtpTransporter(null);
