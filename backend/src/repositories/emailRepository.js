@@ -83,6 +83,19 @@ export async function initializeIndividualEmailRecords({
   };
 }
 
+let individualSmtpDurationMissingUntil = 0;
+
+function isMissingDurationColumnError(error) {
+  const msg = String(error?.message || '');
+  return (
+    error?.code === '42703' ||
+    error?.code === 'PGRST204' ||
+    msg.includes('smtp_duration_ms') ||
+    msg.includes('does not exist') ||
+    msg.includes('Could not find the')
+  );
+}
+
 /**
  * Updates database records based on SMTP outcome
  */
@@ -93,6 +106,7 @@ export async function finalizeEmailRecords({
   outcomeType, // 'sent' | 'failed' | 'outcome_unknown'
   smtpMessageId,
   failureReason,
+  smtpDurationMs = null,
 }) {
   const now = new Date().toISOString();
 
@@ -118,15 +132,36 @@ export async function finalizeEmailRecords({
     campaignStatus = 'completed';
   }
 
-  const { error: attErr } = await supabaseAdmin
+  const baseAttemptUpdate = {
+    status: attemptStatus,
+    smtp_message_id: smtpMessageId || null,
+    failure_reason: failureReason || null,
+    completed_at: now,
+  };
+
+  const canWriteSmtpDuration =
+    outcomeType !== 'outcome_unknown' &&
+    typeof smtpDurationMs === 'number' &&
+    smtpDurationMs >= 0 &&
+    Date.now() > individualSmtpDurationMissingUntil;
+
+  let { error: attErr } = await supabaseAdmin
     .from('email_attempts')
-    .update({
-      status: attemptStatus,
-      smtp_message_id: smtpMessageId || null,
-      failure_reason: failureReason || null,
-      completed_at: now,
-    })
+    .update(
+      canWriteSmtpDuration
+        ? { ...baseAttemptUpdate, smtp_duration_ms: Math.round(smtpDurationMs) }
+        : baseAttemptUpdate
+    )
     .eq('id', attemptId);
+
+  if (attErr && canWriteSmtpDuration && isMissingDurationColumnError(attErr)) {
+    individualSmtpDurationMissingUntil = Date.now() + 5 * 60 * 1000;
+    const retry = await supabaseAdmin
+      .from('email_attempts')
+      .update(baseAttemptUpdate)
+      .eq('id', attemptId);
+    attErr = retry.error;
+  }
 
   if (attErr) {
     throw createDatabaseError('finalizeEmailRecords.email_attempts', attErr);

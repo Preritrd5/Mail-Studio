@@ -8,11 +8,17 @@ function isMissingRpcError(error) {
   return error?.code === 'PGRST202' || String(error?.message || '').includes('Could not find the function');
 }
 
+let attemptTimingColumnsMissingUntil = 0;
+
 function isSchemaFallbackError(error) {
   const msg = String(error?.message || '');
   return (
+    error?.code === '42703' ||
+    error?.code === '42P01' ||
     error?.code === 'PGRST204' ||
+    error?.code === 'PGRST205' ||
     error?.code === '23514' ||
+    msg.includes('does not exist') ||
     msg.includes('Could not find the') ||
     msg.includes('campaigns_status_check')
   );
@@ -394,6 +400,7 @@ export class QueueRepository {
    */
   async recordAttemptTimings(attemptId, timings = {}) {
     if (!attemptId) return;
+    if (Date.now() < attemptTimingColumnsMissingUntil) return;
     const payload = {
       claim_duration_ms: timings.claim_duration_ms ?? null,
       render_duration_ms: timings.render_duration_ms ?? null,
@@ -403,8 +410,12 @@ export class QueueRepository {
       interval_wait_ms: timings.interval_wait_ms ?? null,
     };
     const { error } = await supabaseAdmin.from('email_attempts').update(payload).eq('id', attemptId);
-    if (error && !isSchemaFallbackError(error)) {
-      console.warn('[QueueRepository] Failed updating attempt timings:', error.message);
+    if (error) {
+      if (isSchemaFallbackError(error)) {
+        attemptTimingColumnsMissingUntil = Date.now() + 5 * 60 * 1000;
+      } else {
+        console.warn('[QueueRepository] Failed updating attempt timings:', error.message);
+      }
     }
   }
 
@@ -432,7 +443,7 @@ export class QueueRepository {
 
     if (!rpcError && rpcData) {
       const finalizeDurationMs = Date.now() - finStartMs;
-      await this.recordAttemptTimings(attemptId, {
+      const mergedTimings = {
         ...timings,
         finalize_duration_ms: finalizeDurationMs,
         total_duration_ms:
@@ -440,8 +451,12 @@ export class QueueRepository {
           (timings.render_duration_ms || 0) +
           (timings.smtp_duration_ms || 0) +
           finalizeDurationMs,
-      });
-      return rpcData;
+      };
+      await this.recordAttemptTimings(attemptId, mergedTimings);
+      return {
+        ...rpcData,
+        timings: mergedTimings,
+      };
     }
     if (rpcError && !isMissingRpcError(rpcError)) {
       throw createDatabaseError('QueueRepository.finalizeAttempt.rpc', rpcError);
@@ -802,21 +817,34 @@ export class QueueRepository {
   }
 
   async getCampaignPerformanceMetrics(campaignId) {
-    const { data: attempts, count: exactAttemptCount, error } = await supabaseAdmin
-      .from('email_attempts')
-      .select(
-        'status, started_at, completed_at, smtp_duration_ms, total_duration_ms, claim_duration_ms, render_duration_ms, finalize_duration_ms, interval_wait_ms',
-        { count: 'exact' }
-      )
-      .eq('campaign_id', campaignId)
-      .in('status', ['sent', 'failed', 'outcome_unknown'])
-      .order('completed_at', { ascending: false })
-      .limit(200);
+    let rows = [];
+    let totalAttemptCount = 0;
+    let shouldFallback = Date.now() < attemptTimingColumnsMissingUntil;
 
-    // Fallback gracefully if timing columns are absent before Migration 11 runs
-    let rows = attempts || [];
-    let totalAttemptCount = typeof exactAttemptCount === 'number' ? exactAttemptCount : rows.length;
-    if (error && isSchemaFallbackError(error)) {
+    if (!shouldFallback) {
+      const { data: attempts, count: exactAttemptCount, error } = await supabaseAdmin
+        .from('email_attempts')
+        .select(
+          'status, started_at, completed_at, smtp_duration_ms, total_duration_ms, claim_duration_ms, render_duration_ms, finalize_duration_ms, interval_wait_ms',
+          { count: 'exact' }
+        )
+        .eq('campaign_id', campaignId)
+        .in('status', ['sent', 'failed', 'outcome_unknown'])
+        .order('completed_at', { ascending: false })
+        .limit(200);
+
+      if (error && isSchemaFallbackError(error)) {
+        attemptTimingColumnsMissingUntil = Date.now() + 5 * 60 * 1000;
+        shouldFallback = true;
+      } else if (error) {
+        throw createDatabaseError('QueueRepository.getCampaignPerformanceMetrics', error);
+      } else {
+        rows = attempts || [];
+        totalAttemptCount = typeof exactAttemptCount === 'number' ? exactAttemptCount : rows.length;
+      }
+    }
+
+    if (shouldFallback) {
       const fb = await supabaseAdmin
         .from('email_attempts')
         .select('status, started_at, completed_at', { count: 'exact' })
@@ -824,6 +852,9 @@ export class QueueRepository {
         .in('status', ['sent', 'failed', 'outcome_unknown'])
         .order('completed_at', { ascending: false })
         .limit(200);
+      if (fb.error) {
+        throw createDatabaseError('QueueRepository.getCampaignPerformanceMetrics.fallback', fb.error);
+      }
       rows = fb.data || [];
       totalAttemptCount = typeof fb.count === 'number' ? fb.count : rows.length;
     }

@@ -213,14 +213,14 @@ export async function sendEmailViaSmtp({ to, toName, subject, html, text }) {
 
     if (classified.outcomeType === 'outcome_unknown') {
       // Case C: Uncertain outcome (e.g., connection lost after DATA command was sent)
-      // Must NOT be blindly retried automatically
+      // Must NOT be blindly retried automatically; do not fabricate SMTP completion timing
       console.warn(`[SMTP Service] Uncertain transmission outcome for recipient [masked]: ${err.message || classified.reason}`);
       return {
         success: false,
         outcomeType: 'outcome_unknown',
         errorCategory: classified.category,
         failureReason: classified.reason,
-        smtpDurationMs,
+        smtpDurationMs: null,
         mimeDiagnostics,
       };
     }

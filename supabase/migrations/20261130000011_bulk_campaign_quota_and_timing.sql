@@ -50,12 +50,31 @@ ALTER TABLE public.campaign_recipients
   ADD COLUMN IF NOT EXISTS deferred_reason TEXT;
 
 ALTER TABLE public.email_attempts
-  ADD COLUMN IF NOT EXISTS claim_duration_ms INTEGER,
-  ADD COLUMN IF NOT EXISTS render_duration_ms INTEGER,
-  ADD COLUMN IF NOT EXISTS smtp_duration_ms INTEGER,
-  ADD COLUMN IF NOT EXISTS finalize_duration_ms INTEGER,
-  ADD COLUMN IF NOT EXISTS total_duration_ms INTEGER,
-  ADD COLUMN IF NOT EXISTS interval_wait_ms INTEGER;
+  ADD COLUMN IF NOT EXISTS claim_duration_ms BIGINT,
+  ADD COLUMN IF NOT EXISTS render_duration_ms BIGINT,
+  ADD COLUMN IF NOT EXISTS smtp_duration_ms BIGINT,
+  ADD COLUMN IF NOT EXISTS finalize_duration_ms BIGINT,
+  ADD COLUMN IF NOT EXISTS total_duration_ms BIGINT,
+  ADD COLUMN IF NOT EXISTS interval_wait_ms BIGINT;
+
+ALTER TABLE public.email_attempts
+  DROP CONSTRAINT IF EXISTS email_attempts_claim_duration_nonneg,
+  DROP CONSTRAINT IF EXISTS email_attempts_render_duration_nonneg,
+  DROP CONSTRAINT IF EXISTS email_attempts_smtp_duration_nonneg,
+  DROP CONSTRAINT IF EXISTS email_attempts_finalize_duration_nonneg,
+  DROP CONSTRAINT IF EXISTS email_attempts_total_duration_nonneg,
+  DROP CONSTRAINT IF EXISTS email_attempts_interval_wait_nonneg;
+
+ALTER TABLE public.email_attempts
+  ADD CONSTRAINT email_attempts_claim_duration_nonneg CHECK (claim_duration_ms IS NULL OR claim_duration_ms >= 0),
+  ADD CONSTRAINT email_attempts_render_duration_nonneg CHECK (render_duration_ms IS NULL OR render_duration_ms >= 0),
+  ADD CONSTRAINT email_attempts_smtp_duration_nonneg CHECK (smtp_duration_ms IS NULL OR smtp_duration_ms >= 0),
+  ADD CONSTRAINT email_attempts_finalize_duration_nonneg CHECK (finalize_duration_ms IS NULL OR finalize_duration_ms >= 0),
+  ADD CONSTRAINT email_attempts_total_duration_nonneg CHECK (total_duration_ms IS NULL OR total_duration_ms >= 0),
+  ADD CONSTRAINT email_attempts_interval_wait_nonneg CHECK (interval_wait_ms IS NULL OR interval_wait_ms >= 0);
+
+CREATE INDEX IF NOT EXISTS idx_email_attempts_campaign_status_completed
+  ON public.email_attempts (campaign_id, status, completed_at DESC);
 
 -- ------------------------------------------------------------------------------
 -- 3. TABLE: sender_quota_state

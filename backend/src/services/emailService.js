@@ -214,6 +214,7 @@ export async function executeSendIndividualEmail(rawPayload, user, admin = null)
       outcomeType: 'failed',
       smtpMessageId: null,
       failureReason: blockedState.blocked_reason,
+      smtpDurationMs: smtpResult.smtpDurationMs ?? null,
       storedInDb,
     });
     return {
@@ -245,6 +246,7 @@ export async function executeSendIndividualEmail(rawPayload, user, admin = null)
     outcomeType: smtpResult.outcomeType,
     smtpMessageId: smtpResult.messageId,
     failureReason: smtpResult.failureReason,
+    smtpDurationMs: smtpResult.outcomeType === 'outcome_unknown' ? null : (smtpResult.smtpDurationMs ?? null),
     storedInDb,
   });
 

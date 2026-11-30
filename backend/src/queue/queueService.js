@@ -125,13 +125,18 @@ export class QueueService {
         outcomeType: 'outcome_unknown',
         failureReason: err.message,
         messageId: null,
-        smtpDurationMs: Date.now() - smtpStartMs,
+        smtpDurationMs: null,
       };
     } finally {
       smtpDispatchCoordinator.releaseDispatch('bulk_worker');
     }
 
-    const smtpDurationMs = smtpResult.smtpDurationMs ?? (Date.now() - smtpStartMs);
+    const smtpDurationMs =
+      smtpResult.outcomeType === 'outcome_unknown'
+        ? null
+        : typeof smtpResult.smtpDurationMs === 'number'
+        ? Math.max(0, Math.round(smtpResult.smtpDurationMs))
+        : Math.max(0, Date.now() - smtpStartMs);
 
     // 4. Handle provider daily sending limit exhaustion cleanly (DO NOT fail remaining recipients!)
     if (smtpResult.outcomeType === 'quota_blocked' || smtpResult.isQuotaLimit) {
