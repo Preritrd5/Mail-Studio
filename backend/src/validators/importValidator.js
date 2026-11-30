@@ -21,6 +21,11 @@ export const updateSelectionSchema = z.object({
 
 export const commitImportSchema = z.object({
   campaignName: z.string().trim().min(3, 'Campaign name must be at least 3 characters.').max(255, 'Campaign name cannot exceed 255 characters.'),
-  templateId: z.string().regex(UUID_REGEX, 'Template ID must be a valid UUID.'),
+  templateId: z.string().regex(UUID_REGEX, 'Template ID must be a valid UUID.').optional().nullable(),
   idempotencyKey: z.string().trim().min(8, 'Idempotency key must be at least 8 characters.').max(128),
+  subject: z.string().trim().min(1).max(255).optional(),
+  html_content: z.string().optional(),
+  text_content: z.string().optional(),
+  blocks: z.array(z.any()).optional(),
+  startImmediately: z.boolean().optional(),
 });

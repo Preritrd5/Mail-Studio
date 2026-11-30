@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { User, Session } from '@supabase/supabase-js';
 import { supabase } from '../services/supabaseClient';
 import { AuthService, AdminProfile } from '../services/authService';
+import { IndexedDbDraftStore } from '../services/indexedDbDraftStore';
 
 interface AuthContextType {
   user: User | null;
@@ -200,6 +201,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     wasAuthenticatedRef.current = false;
     setIsMutatingAuth(true);
     try {
+      await IndexedDbDraftStore.clearAccountDrafts(user?.id);
       await AuthService.signOut();
     } catch (e) {
       console.warn('Sign out notice', e);
@@ -212,7 +214,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setSessionExpired(false);
       setIsMutatingAuth(false);
     }
-  }, []);
+  }, [user?.id]);
 
   return (
     <AuthContext.Provider

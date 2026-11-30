@@ -32,6 +32,7 @@ import {
   formatMessageBodyToEmailHtml,
   normalizeGreetingPlainText,
 } from '../services/greetingFormatter';
+import { IndexedDbDraftStore } from '../services/indexedDbDraftStore';
 
 const COMPOSE_DRAFT_STORAGE_KEY = 'snpsunexus_compose_draft_v1';
 
@@ -279,7 +280,26 @@ export const ComposeEmailView: React.FC = () => {
     } catch {
       // Ignore restricted sessionStorage access
     }
-  }, [draft]);
+    if (user?.id) {
+      void IndexedDbDraftStore.saveDraft(user.id, 'compose_email', draft);
+    }
+  }, [draft, user?.id]);
+
+  // Recover account-scoped IndexedDB compose draft on cold PWA startup when sessionStorage is empty
+  useEffect(() => {
+    if (!user?.id) return;
+    const isCurrentlyEmpty =
+      !draft.recipientName && !draft.recipient && !draft.subject && !draft.messageBody && !draft.selectedTemplateId;
+    if (!isCurrentlyEmpty) return;
+
+    void IndexedDbDraftStore.loadDraft<ComposeDraftState>(user.id, 'compose_email').then((saved) => {
+      if (!saved?.value) return;
+      const v = saved.value;
+      if (v.recipientName || v.recipient || v.subject || v.messageBody || v.selectedTemplateId) {
+        setDraft((prev) => ({ ...prev, ...v }));
+      }
+    });
+  }, [user?.id]);
 
   // Responsive panel state: toggle buttons appear ONLY below 1024px (mobile/tablet)
   const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
@@ -700,6 +720,9 @@ export const ComposeEmailView: React.FC = () => {
       window.sessionStorage?.removeItem(COMPOSE_DRAFT_STORAGE_KEY);
     } catch {
       // Ignore restricted sessionStorage access
+    }
+    if (user?.id) {
+      void IndexedDbDraftStore.removeDraft(user.id, 'compose_email');
     }
     setTemplateRemovedNotice(null);
     setErrors({});

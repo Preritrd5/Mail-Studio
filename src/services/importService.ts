@@ -288,8 +288,13 @@ export class ImportService {
     id: string,
     payload: {
       campaignName: string;
-      templateId: string;
+      templateId?: string | null;
       idempotencyKey: string;
+      subject?: string;
+      html_content?: string;
+      text_content?: string;
+      blocks?: any[];
+      startImmediately?: boolean;
     }
   ): Promise<{
     campaign_id: string;

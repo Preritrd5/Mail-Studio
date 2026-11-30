@@ -374,7 +374,10 @@ export async function cancelBatch(batchId) {
 /**
  * Atomically commit import batch and create bulk campaign with idempotency
  */
-export async function commitBatch(batchId, { campaignName, templateId, adminId, idempotencyKey }) {
+export async function commitBatch(
+  batchId,
+  { campaignName, templateId, adminId, idempotencyKey, subject, html_content, text_content, blocks, startImmediately }
+) {
   const batch = await getBatchById(batchId);
   if (!batch) {
     const err = new Error('Import batch not found.');
@@ -403,38 +406,62 @@ export async function commitBatch(batchId, { campaignName, templateId, adminId, 
     throw err;
   }
 
-  const template = await getTemplateById(templateId);
-  if (!template) {
-    const err = new Error(`Selected template (${templateId}) could not be loaded for campaign creation.`);
-    err.statusCode = 404;
+  let template = null;
+  if (templateId) {
+    template = await getTemplateById(templateId);
+    if (!template) {
+      const err = new Error(`Selected template (${templateId}) could not be loaded for campaign creation.`);
+      err.statusCode = 404;
+      throw err;
+    }
+  } else if (!subject || (!html_content && !text_content)) {
+    const err = new Error('Either a saved templateId or custom subject and message content is required.');
+    err.statusCode = 400;
     throw err;
   }
-  const personalizationAnalysis = analyzeTemplatePersonalizationCompatibility(template);
 
-  const { data: rpcResult, error: rpcError } = await supabaseAdmin.rpc('commit_import_batch', {
-    p_batch_id: batchId,
-    p_campaign_name: campaignName.trim(),
-    p_template_id: templateId,
-    p_admin_id: adminId,
-    p_idempotency_key: idempotencyKey,
+  const effectiveSubject = (typeof subject === 'string' && subject.trim()) ? subject.trim() : template.subject;
+  const effectiveHtml = (typeof html_content === 'string' && html_content.trim()) ? html_content : (template?.html_content || '');
+  const effectiveText = (typeof text_content === 'string' && text_content.trim()) ? text_content : (template?.text_content || '');
+  const hasCustomEdits = Boolean(
+    (typeof subject === 'string' && subject.trim() && subject.trim() !== template?.subject) ||
+    (typeof html_content === 'string' && html_content.trim() && html_content !== template?.html_content) ||
+    (typeof text_content === 'string' && text_content.trim() && text_content !== template?.text_content) ||
+    (Array.isArray(blocks) && blocks.length > 0)
+  );
+
+  const personalizationAnalysis = analyzeTemplatePersonalizationCompatibility({
+    subject: effectiveSubject,
+    html_content: effectiveHtml,
+    text_content: effectiveText,
   });
 
-  if (!rpcError && rpcResult) {
-    if (!rpcResult.success) {
-      throw new Error(rpcResult.error || 'Import commit RPC failed.');
+  // Use atomic RPC ONLY when committing unmodified template (preserves existing RPC behavior)
+  if (!hasCustomEdits && templateId && !startImmediately) {
+    const { data: rpcResult, error: rpcError } = await supabaseAdmin.rpc('commit_import_batch', {
+      p_batch_id: batchId,
+      p_campaign_name: campaignName.trim(),
+      p_template_id: templateId,
+      p_admin_id: adminId,
+      p_idempotency_key: idempotencyKey,
+    });
+
+    if (!rpcError && rpcResult) {
+      if (!rpcResult.success) {
+        throw new Error(rpcResult.error || 'Import commit RPC failed.');
+      }
+      clearTransientBatchFile(batchId);
+      return {
+        ...rpcResult,
+        personalization_warnings: personalizationAnalysis.missingFields,
+      };
     }
-    clearTransientBatchFile(batchId);
-    return {
-      ...rpcResult,
-      personalization_warnings: personalizationAnalysis.missingFields,
-    };
+
+    if (rpcError && !isMissingRpcError(rpcError)) {
+      throw createDatabaseError('importRepository.commitBatch.rpc', rpcError);
+    }
   }
 
-  if (rpcError && !isMissingRpcError(rpcError)) {
-    throw createDatabaseError('importRepository.commitBatch.rpc', rpcError);
-  }
-
-  // Fallback ONLY to direct Supabase table operations when commit_import_batch RPC function isn't installed
   const { data: rowsData, error: rowsErr } = await supabaseAdmin
     .from('import_batch_rows')
     .select('*')
@@ -463,19 +490,23 @@ export async function commitBatch(batchId, { campaignName, templateId, adminId, 
     id: campaignId,
     campaign_name: campaignName.trim(),
     campaign_type: 'bulk',
-    subject: template.subject,
-    template_id: template.id,
-    template_version: template.version || 1,
+    subject: effectiveSubject,
+    template_id: template?.id || null,
+    template_version: template?.version || 1,
     template_snapshot: {
-      template_id: template.id,
-      version: template.version || 1,
-      name: template.name,
-      subject: template.subject,
-      html_content: template.html_content,
-      text_content: template.text_content,
+      template_id: template?.id || null,
+      version: template?.version || 1,
+      content_version: 1,
+      name: template?.name || 'Custom Campaign Message',
+      subject: effectiveSubject,
+      html_content: effectiveHtml,
+      text_content: effectiveText,
+      ...(Array.isArray(blocks) ? { blocks } : {}),
       captured_at: now,
+      ...(startImmediately ? { snapshot_locked_at: now } : {}),
     },
-    status: 'ready',
+    status: startImmediately ? 'queued' : 'ready',
+    ...(startImmediately ? { started_at: now } : {}),
     total_recipients: selectedRows.length,
     sent_count: 0,
     failed_count: 0,

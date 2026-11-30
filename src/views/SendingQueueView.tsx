@@ -15,7 +15,12 @@ import {
   History,
   ChevronRight,
   Server,
-  Lock
+  Lock,
+  Edit3,
+  Eye,
+  Gauge,
+  ShieldAlert,
+  WifiOff
 } from 'lucide-react';
 import { Card, CardHeader } from '../components/common/Card';
 import { Button } from '../components/common/Button';
@@ -23,6 +28,8 @@ import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
 import { LoadingSpinner, CardSkeleton, TableSkeleton, SyncStatusPill } from '../components/common/Loading';
 import { StateNotice, classifyApiError } from '../components/common/StateNotice';
+import { CampaignRecipientsManager } from '../components/queue/CampaignRecipientsManager';
+import { CampaignContentModal } from '../components/queue/CampaignContentModal';
 import { useApp } from '../context/AppContext';
 import { useAuth } from '../context/AuthContext';
 import { 
@@ -30,9 +37,22 @@ import {
   WorkerHealth, 
   QueueCampaign, 
   QueueRecipient, 
-  QueueEvent 
+  QueueEvent,
+  SenderQuotaState,
+  CampaignPerformanceMetrics
 } from '../services/queueService';
 import { useUrlQueryState } from '../hooks/useUrlQueryState';
+
+function formatDurationCompact(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0s';
+  const totalSec = Math.ceil(ms / 1000);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
 
 export const SendingQueueView: React.FC = () => {
   const {
@@ -41,6 +61,8 @@ export const SendingQueueView: React.FC = () => {
     isAutoDispatching,
     isQueueStepInFlight,
     autoCountdownSeconds,
+    isDeviceOnline,
+    isBackendWorkerActive,
     refreshQueueBadge,
     triggerImmediateQueueStep,
   } = useApp();
@@ -57,6 +79,7 @@ export const SendingQueueView: React.FC = () => {
   const [syncStatusCode, setSyncStatusCode] = useState<number | undefined>(undefined);
   const [syncErrorCode, setSyncErrorCode] = useState<string | undefined>(undefined);
   const [worker, setWorker] = useState<WorkerHealth | null>(null);
+  const [quota, setQuota] = useState<SenderQuotaState | null>(null);
   const [campaigns, setCampaigns] = useState<QueueCampaign[]>([]);
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(() => searchParams.get('campaign'));
 
@@ -66,6 +89,11 @@ export const SendingQueueView: React.FC = () => {
   const [activeCampaign, setActiveCampaign] = useState<QueueCampaign | null>(null);
   const [recipients, setRecipients] = useState<QueueRecipient[]>([]);
   const [events, setEvents] = useState<QueueEvent[]>([]);
+  const [performance, setPerformance] = useState<CampaignPerformanceMetrics | null>(null);
+  const [contentModalOpen, setContentModalOpen] = useState<boolean>(false);
+  const [contentModalEditMode, setContentModalEditMode] = useState<boolean>(false);
+  const [updatingQuotaPolicy, setUpdatingQuotaPolicy] = useState<boolean>(false);
+  const [quotaCooldownSeconds, setQuotaCooldownSeconds] = useState<number>(0);
 
   // Action states (granular single-flight tracking so exact clicked button displays spinner)
   type QueuePendingAction = 'start' | 'pause' | 'resume' | 'cancel' | 'resolve' | null;
@@ -99,11 +127,13 @@ export const SendingQueueView: React.FC = () => {
 
     if (!user?.id) {
       setWorker(null);
+      setQuota(null);
       setCampaigns([]);
       setSelectedCampaignId(null);
       setActiveCampaign(null);
       setRecipients([]);
       setEvents([]);
+      setPerformance(null);
       setSyncStatus('auth_required');
       setSyncErrorMessage('Sign in as an administrator to inspect queue telemetry and control campaign dispatch.');
       setSyncStatusCode(401);
@@ -123,6 +153,7 @@ export const SendingQueueView: React.FC = () => {
       const statusData = await queueService.getStatus();
       if (!isMountedRef.current) return;
       setWorker(statusData.worker);
+      setQuota(statusData.quota || statusData.worker?.quota || null);
       setCampaigns(statusData.active_campaigns);
       setSyncStatus('synced');
       setSyncErrorMessage(null);
@@ -145,21 +176,34 @@ export const SendingQueueView: React.FC = () => {
         setActiveCampaign(details.campaign);
         setRecipients(details.recipients);
         setEvents(details.events);
+        setPerformance(details.performance || null);
       } else {
         setActiveCampaign(null);
         setRecipients([]);
         setEvents([]);
+        setPerformance(null);
       }
     } catch (err: any) {
       if (!isMountedRef.current) return;
       const classified = classifyApiError(err, 'Unable to communicate with the sequential queue backend.');
-      setWorker(null);
-      setCampaigns([]);
-      setActiveCampaign(null);
-      setRecipients([]);
-      setEvents([]);
+      const isTransientOffline = !isDeviceOnline || classified.errorCode === 'NETWORK_UNAVAILABLE';
+      if (!isTransientOffline || campaigns.length === 0) {
+        if (classified.isAuthError) {
+          setWorker(null);
+          setQuota(null);
+          setCampaigns([]);
+          setActiveCampaign(null);
+          setRecipients([]);
+          setEvents([]);
+          setPerformance(null);
+        }
+      }
       setSyncStatus(classified.isAuthError ? 'auth_required' : 'failed');
-      setSyncErrorMessage(classified.message);
+      setSyncErrorMessage(
+        isTransientOffline
+          ? 'Your browser is temporarily offline or unreachable from the API. Backend worker execution continues independently when deployed.'
+          : classified.message
+      );
       setSyncStatusCode(classified.statusCode);
       setSyncErrorCode(classified.errorCode);
     } finally {
@@ -170,7 +214,7 @@ export const SendingQueueView: React.FC = () => {
         setBackgroundSyncing(false);
       }
     }
-  }, [isAuthLoading, user?.id]);
+  }, [isAuthLoading, user?.id, isDeviceOnline, campaigns.length]);
 
   // Initial load and live sync whenever global auto-dispatcher completes a step
   useEffect(() => {
@@ -178,17 +222,20 @@ export const SendingQueueView: React.FC = () => {
   }, [loadQueueData, queueSyncVersion]);
 
   // Poll when viewing Sending Queue (3s during active dispatches, 10s when idle)
-  const hasActiveQueueWork = campaigns.some(c => ['running', 'queued', 'needs_review'].includes(c.status));
+  const hasActiveQueueWork = campaigns.some(c =>
+    ['running', 'queued', 'needs_review', 'paused_daily_limit'].includes(c.status)
+  );
   useEffect(() => {
-    if (!user?.id || syncStatus !== 'synced') return;
+    if (!user?.id || !isDeviceOnline) return;
+    if (syncStatus !== 'synced' && syncStatus !== 'failed') return;
     const intervalMs = hasActiveQueueWork || isAutoDispatching || worker?.healthy ? 3000 : 10000;
     const timer = setInterval(() => {
       loadQueueData(true);
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [user?.id, syncStatus, hasActiveQueueWork, isAutoDispatching, worker?.healthy, loadQueueData]);
+  }, [user?.id, isDeviceOnline, syncStatus, hasActiveQueueWork, isAutoDispatching, worker?.healthy, loadQueueData]);
 
-  // Calculate 5-second interval countdown fallback every 500ms
+  // Calculate 5-second interval countdown fallback + quota cooldown countdown every 500ms
   useEffect(() => {
     const timer = setInterval(() => {
       if (worker?.next_send_allowed_at) {
@@ -198,9 +245,17 @@ export const SendingQueueView: React.FC = () => {
       } else {
         setLocalCountdownSeconds(0);
       }
+
+      const eligibleIso = activeCampaign?.next_eligible_send_at || quota?.next_eligible_send_at;
+      if (eligibleIso && (activeCampaign?.status === 'paused_daily_limit' || quota?.is_cooldown_active)) {
+        const diffMs = new Date(eligibleIso).getTime() - Date.now();
+        setQuotaCooldownSeconds(Math.max(0, Math.ceil(diffMs / 1000)));
+      } else {
+        setQuotaCooldownSeconds(0);
+      }
     }, 500);
     return () => clearInterval(timer);
-  }, [worker?.next_send_allowed_at]);
+  }, [worker?.next_send_allowed_at, activeCampaign?.next_eligible_send_at, activeCampaign?.status, quota?.next_eligible_send_at, quota?.is_cooldown_active]);
 
   // Switch active campaign
   const handleSelectCampaign = async (campaignId: string) => {
@@ -212,6 +267,7 @@ export const SendingQueueView: React.FC = () => {
       setActiveCampaign(details.campaign);
       setRecipients(details.recipients);
       setEvents(details.events);
+      setPerformance(details.performance || null);
     } catch (err: any) {
       addToast({
         type: 'error',
@@ -220,6 +276,30 @@ export const SendingQueueView: React.FC = () => {
       });
     } finally {
       if (isMountedRef.current) setIsLoadingRecipients(false);
+    }
+  };
+
+  // Switch configured provider daily quota policy
+  const handleUpdateQuotaPolicy = async (providerType: SenderQuotaState['provider_type']) => {
+    if (updatingQuotaPolicy) return;
+    setUpdatingQuotaPolicy(true);
+    try {
+      const updatedQuota = await queueService.updateQuotaPolicy({ provider_type: providerType });
+      if (!isMountedRef.current) return;
+      setQuota(updatedQuota);
+      addToast({
+        type: 'success',
+        title: 'Sending Quota Policy Updated',
+        message: `Configured provider policy: ${updatedQuota.policy?.label || providerType} (${updatedQuota.daily_limit} / ${updatedQuota.window_hours}h).`,
+      });
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        title: 'Quota Policy Update Failed',
+        message: err.message || 'Could not update provider quota policy.',
+      });
+    } finally {
+      if (isMountedRef.current) setUpdatingQuotaPolicy(false);
     }
   };
 
@@ -345,23 +425,34 @@ export const SendingQueueView: React.FC = () => {
   const isRunning = activeCampaign?.status === 'running';
   const isQueued = activeCampaign?.status === 'queued';
   const isPaused = activeCampaign?.status === 'paused';
+  const isDailyLimitPaused = activeCampaign?.status === 'paused_daily_limit';
   const isNeedsReview = activeCampaign?.status === 'needs_review' || (activeCampaign?.outcome_unknown_count || 0) > 0;
   const isCompleted = activeCampaign?.status === 'completed';
   const isCancelled = activeCampaign?.status === 'cancelled';
   const isReady = activeCampaign?.status === 'ready' || activeCampaign?.status === 'draft';
+  const isQuotaBlocked = isDailyLimitPaused || Boolean(quota?.is_cooldown_active);
 
   const total = activeCampaign?.total_recipients || 0;
   const sent = activeCampaign?.sent_count || 0;
   const failed = activeCampaign?.failed_count || 0;
   const pending = activeCampaign?.pending_count || 0;
+  const cancelled = activeCampaign?.cancelled_count || 0;
   const unknown = activeCampaign?.outcome_unknown_count || 0;
   const progressPct = total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : 0;
+
+  const avgSmtpMs = performance?.avg_smtp_ms && performance.avg_smtp_ms > 0 ? performance.avg_smtp_ms : 350;
+  const estimatedRemainingMs =
+    performance?.estimated_remaining_ms && performance.estimated_remaining_ms > 0
+      ? performance.estimated_remaining_ms
+      : pending > 0
+      ? pending * ((worker?.policy?.mandatory_interval_seconds || 5) * 1000 + avgSmtpMs)
+      : 0;
 
   // Current truly in-flight recipient (never promote 'pending' as in-flight)
   const currentInFlight = recipients.find(r => r.status === 'sending') || null;
   const nextPendingRecipient = recipients.find(r => r.status === 'pending') || null;
 
-  // Determine Auto-Dispatch & Worker Status Label strictly from verified backend state
+  // Determine Auto-Dispatch & Worker Status Label strictly from verified backend state + real device connectivity
   const autoDispatchSupported = Boolean(worker?.auto_dispatch_supported ?? syncStatus === 'synced');
   const getWorkerStatusInfo = () => {
     if (syncStatus === 'auth_required') {
@@ -373,16 +464,37 @@ export const SendingQueueView: React.FC = () => {
         countdownText: 'Locked',
       };
     }
+    if (!isDeviceOnline) {
+      return {
+        label: 'Your Device Is Offline',
+        sub: isBackendWorkerActive
+          ? 'Server-side campaign processing continues independently on the backend worker.'
+          : 'Browser is offline. Cached queue state shown below; changes sync automatically on reconnect.',
+        dotClass: 'bg-amber-400',
+        statusColor: 'text-amber-300',
+        countdownText: 'Device Offline',
+      };
+    }
     if (syncStatus === 'failed') {
       return {
-        label: 'Queue Synchronization Offline',
+        label: 'Worker Connection Interrupted',
         sub:
           syncErrorCode === 'DATABASE_SCHEMA_MISSING'
             ? 'Connected Supabase project database schema has not been initialized yet.'
-            : 'Unable to synchronize with queue backend. Inspect details below.',
+            : 'Connection to queue API temporarily unavailable. Retrying automatically.',
         dotClass: 'bg-rose-500 animate-pulse',
         statusColor: 'text-rose-400',
-        countdownText: 'Offline',
+        countdownText: 'Unavailable',
+      };
+    }
+    if (isDailyLimitPaused || quota?.is_cooldown_active) {
+      const cooldownLabel = quotaCooldownSeconds > 0 ? formatDurationCompact(quotaCooldownSeconds * 1000) : 'Cooldown Ready';
+      return {
+        label: 'Daily Sending Limit Reached',
+        sub: `Provider sending quota reached for ${quota?.sender_email || 'sender'}. Unsent recipients remain safely queued as Pending.`,
+        dotClass: 'bg-amber-400',
+        statusColor: 'text-amber-400',
+        countdownText: cooldownLabel,
       };
     }
     if (isRunning || isQueued || isAutoDispatching) {
@@ -392,7 +504,9 @@ export const SendingQueueView: React.FC = () => {
           : countdownSeconds > 0
           ? 'Auto-Dispatch Active (5s Interval)'
           : 'Auto-Dispatch Running',
-        sub: `Automatically sending 1 recipient every 5 seconds (${pending} pending). Keep Mail Studio open until completion.`,
+        sub: worker?.background_worker_active
+          ? `Dedicated background worker running every 5s (${pending} pending) — continues even if you close this tab.`
+          : `Automatically sending 1 recipient every 5s (${pending} pending) across pooled TLS transport.`,
         dotClass: 'bg-emerald-400 animate-pulse',
         statusColor: 'text-emerald-400',
         countdownText: isQueueStepInFlight
@@ -528,15 +642,97 @@ export const SendingQueueView: React.FC = () => {
           errorCode={syncErrorCode}
         />
       )}
-      {syncStatus === 'failed' && (
+      {syncStatus === 'failed' && !isDeviceOnline && (
+        <div className="p-4 bg-amber-50 border border-amber-300 rounded-[12px] text-amber-950 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <WifiOff size={20} className="text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              <h4 className="text-sm font-bold text-amber-900">Your Device Is Offline</h4>
+              <p className="text-xs text-amber-800 mt-0.5">
+                Server-side campaign processing continues on the backend worker even while your device is offline.
+              </p>
+            </div>
+          </div>
+          <Button variant="outline" size="sm" onClick={() => loadQueueData(false)}>
+            Reconnect Sync
+          </Button>
+        </div>
+      )}
+      {syncStatus === 'failed' && isDeviceOnline && (
         <StateNotice
           kind="error"
-          title="Queue Synchronization Error"
+          title="Worker Connection Interrupted"
           message={syncErrorMessage || undefined}
           statusCode={syncStatusCode}
           errorCode={syncErrorCode}
           onRetry={() => loadQueueData(false)}
         />
+      )}
+
+      {/* Daily Sending Limit Reached & Provider Quota Policy Banner */}
+      {(isQuotaBlocked || quota?.is_quota_blocked) && (
+        <div className="p-4 bg-amber-50 border-2 border-amber-300 rounded-[12px] text-amber-950 space-y-3 shadow-xs">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <ShieldAlert size={22} className="text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="text-sm font-bold text-amber-950">
+                    Daily Sending Limit Reached
+                  </h4>
+                  <Badge variant="warning" size="sm" dot>
+                    Scheduled — Waiting for Sending Limit Reset
+                  </Badge>
+                </div>
+                <p className="text-xs text-amber-900 mt-1">
+                  {activeCampaign?.pause_reason ||
+                    quota?.blocked_reason ||
+                    'SMTP provider rejected or restricted further sending due to daily/rolling quota.'}{' '}
+                  All <strong>{pending}</strong> remaining recipients are preserved safely as{' '}
+                  <strong>Pending</strong> (zero emails marked failed), and cross-campaign bypass for{' '}
+                  <span className="font-mono">{quota?.sender_email || 'active sender'}</span> is blocked until reset.
+                </p>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-amber-900 mt-2 font-medium">
+                  <span>
+                    Rolling 24h Window Sent: <strong>{quota?.rolling_window_sent_count ?? sent}</strong> /{' '}
+                    {quota?.daily_limit ?? 500}
+                  </span>
+                  {(activeCampaign?.next_eligible_send_at || quota?.next_eligible_send_at) && (
+                    <span>
+                      Estimated Eligible Reset:{' '}
+                      <strong className="font-mono">
+                        {new Date(
+                          (activeCampaign?.next_eligible_send_at || quota?.next_eligible_send_at) as string
+                        ).toLocaleString()}
+                      </strong>{' '}
+                      ({quotaCooldownSeconds > 0 ? `${formatDurationCompact(quotaCooldownSeconds * 1000)} remaining` : 'Ready'})
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {quota?.available_policies && quota.available_policies.length > 0 && (
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                <select
+                  aria-label="Sending Provider Quota Policy"
+                  value={quota.provider_type}
+                  disabled={updatingQuotaPolicy}
+                  onChange={(e) =>
+                    handleUpdateQuotaPolicy(e.target.value as SenderQuotaState['provider_type'])
+                  }
+                  className="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-medium text-[#172E58]"
+                >
+                  {quota.available_policies.map((p) => (
+                    <option key={p.provider_type} value={p.provider_type}>
+                      {p.label} ({p.daily_limit}/24h)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+        </div>
       )}
 
       {/* 2. Needs Review / Outcome Unknown Urgent Alert Banner */}
@@ -590,11 +786,11 @@ export const SendingQueueView: React.FC = () => {
         </div>
       )}
 
-      {/* 3. Campaign Selector Tabs & 4. Active Campaign Dispatch Monitor (only when synced) */}
-      {!loading && syncStatus === 'synced' && (
+      {/* 3. Campaign Selector Tabs & 4. Active Campaign Dispatch Monitor (synced or cached while device offline) */}
+      {!loading && (syncStatus === 'synced' || (!isDeviceOnline && campaigns.length > 0)) && (
         <>
-          <div className="flex items-center justify-between gap-3 overflow-x-auto pb-1">
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-1">
+            <div className="flex flex-wrap items-center gap-2 overflow-x-auto">
               <span className="text-xs font-semibold text-[#64748B] uppercase tracking-wider shrink-0">
                 Bulk Campaigns ({campaigns.length}):
               </span>
@@ -618,6 +814,27 @@ export const SendingQueueView: React.FC = () => {
                 })}
               </div>
             </div>
+
+            {quota && quota.available_policies && quota.available_policies.length > 0 && !isQuotaBlocked && (
+              <div className="flex items-center gap-2 shrink-0 text-xs">
+                <span className="text-[#64748B] font-medium">Quota Policy:</span>
+                <select
+                  aria-label="Provider Sending Policy"
+                  value={quota.provider_type}
+                  disabled={updatingQuotaPolicy}
+                  onChange={(e) =>
+                    handleUpdateQuotaPolicy(e.target.value as SenderQuotaState['provider_type'])
+                  }
+                  className="px-2.5 py-1 rounded-lg border border-[#CBD5E1] bg-white text-xs font-medium text-[#172E58]"
+                >
+                  {quota.available_policies.map((p) => (
+                    <option key={p.provider_type} value={p.provider_type}>
+                      {p.label} ({quota.rolling_window_sent_count}/{p.daily_limit})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
           {activeCampaign ? (
@@ -628,6 +845,7 @@ export const SendingQueueView: React.FC = () => {
                 <Badge
                   variant={
                     isRunning ? 'info' :
+                    isDailyLimitPaused ? 'warning' :
                     isNeedsReview ? 'warning' :
                     isPaused ? 'warning' :
                     isCompleted ? 'success' :
@@ -637,6 +855,7 @@ export const SendingQueueView: React.FC = () => {
                   dot
                 >
                   {isRunning ? 'Running Sequential Dispatch' :
+                   isDailyLimitPaused ? 'Daily Sending Limit Reached' :
                    isNeedsReview ? 'Needs Administrative Review' :
                    isPaused ? 'Execution Paused' :
                    isCompleted ? 'Campaign Completed' :
@@ -645,6 +864,15 @@ export const SendingQueueView: React.FC = () => {
                 <span className="text-xs text-slate-300">
                   • Target: {total} Recipients
                 </span>
+                {activeCampaign.snapshot_locked_at ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300 font-medium">
+                    <Lock size={11} /> Snapshot Locked (v{activeCampaign.content_version || 1})
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-[#C69A4C] font-medium">
+                    <Edit3 size={11} /> Content Editable Before Send
+                  </span>
+                )}
               </div>
               <h2 className="text-xl font-bold tracking-tight">
                 {activeCampaign.campaign_name}
@@ -656,6 +884,19 @@ export const SendingQueueView: React.FC = () => {
 
             {/* Campaign Controls */}
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                variant="outline"
+                size="md"
+                icon={activeCampaign.snapshot_locked_at ? <Eye size={15} /> : <Edit3 size={15} />}
+                onClick={() => {
+                  setContentModalEditMode(!activeCampaign.snapshot_locked_at && !isRunning);
+                  setContentModalOpen(true);
+                }}
+                className="bg-white/10 hover:bg-white/20 text-white border-white/25"
+              >
+                {activeCampaign.snapshot_locked_at ? 'View / Revise Content' : 'Edit Content'}
+              </Button>
+
               {isRunning || isQueued ? (
                 <Button
                   variant="outline"
@@ -668,6 +909,26 @@ export const SendingQueueView: React.FC = () => {
                   className="bg-white/10 hover:bg-white/20 text-white border-white/20"
                 >
                   Pause
+                </Button>
+              ) : isDailyLimitPaused ? (
+                <Button
+                  variant="gold"
+                  size="md"
+                  isLoading={pendingAction === 'resume'}
+                  loadingText="Resuming..."
+                  icon={<Play size={16} />}
+                  onClick={handleResume}
+                  disabled={actionLoading || quotaCooldownSeconds > 0}
+                  title={
+                    quotaCooldownSeconds > 0
+                      ? `Waiting for provider quota cooldown (${formatDurationCompact(quotaCooldownSeconds * 1000)})`
+                      : 'Resume remaining pending recipients'
+                  }
+                  className="font-bold"
+                >
+                  {quotaCooldownSeconds > 0
+                    ? `Cooldown (${formatDurationCompact(quotaCooldownSeconds * 1000)})`
+                    : 'Resume Campaign'}
                 </Button>
               ) : isPaused ? (
                 <Button
@@ -690,7 +951,7 @@ export const SendingQueueView: React.FC = () => {
                   loadingText="Starting..."
                   icon={<Play size={16} />}
                   onClick={handleStart}
-                  disabled={actionLoading}
+                  disabled={actionLoading || pending === 0}
                   className="font-bold shadow-md"
                 >
                   Start Sequential Send
@@ -723,14 +984,18 @@ export const SendingQueueView: React.FC = () => {
             </div>
           </div>
 
-          {/* Progress bar & live stats */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs">
+          {/* Progress bar & live stats + measured throughput telemetry */}
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-slate-200">
                 Dispatched {sent} of {total} total recipients ({progressPct}%)
               </span>
               <span className="text-[#C69A4C] font-mono font-semibold">
-                {pending > 0 ? `ETA: ~${pending * 5}s remaining (5s interval)` : 'Batch Completed'}
+                {pending > 0
+                  ? isDailyLimitPaused
+                    ? `${pending} pending — Scheduled after limit reset`
+                    : `ETA: ~${formatDurationCompact(estimatedRemainingMs)} remaining (5s interval + ~${avgSmtpMs}ms SMTP)`
+                  : 'Batch Completed'}
               </span>
             </div>
 
@@ -738,7 +1003,7 @@ export const SendingQueueView: React.FC = () => {
               <div 
                 className={`h-full rounded-full transition-all duration-300 ${
                   isNeedsReview ? 'bg-amber-400' :
-                  isPaused ? 'bg-amber-400' :
+                  isDailyLimitPaused || isPaused ? 'bg-amber-400' :
                   isCompleted ? 'bg-emerald-400' :
                   'bg-gradient-to-r from-[#1456AD] via-[#C69A4C] to-emerald-400'
                 }`}
@@ -746,13 +1011,33 @@ export const SendingQueueView: React.FC = () => {
               />
             </div>
 
-            <div className="flex flex-wrap items-center justify-between text-xs text-slate-300 pt-1">
-              <span>Sent: <strong className="text-white">{sent}</strong></span>
-              <span>Pending: <strong className="text-[#C69A4C]">{pending}</strong></span>
-              <span>Failed / Bounces: <strong className="text-rose-400">{failed}</strong></span>
-              {unknown > 0 && (
-                <span className="text-amber-300 font-bold">Outcome Unknown: {unknown}</span>
-              )}
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300 pt-1">
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
+                <span>Sent: <strong className="text-white">{sent}</strong></span>
+                <span>Pending: <strong className="text-[#C69A4C]">{pending}</strong></span>
+                <span>Failed / Bounces: <strong className="text-rose-400">{failed}</strong></span>
+                {cancelled > 0 && (
+                  <span>Cancelled: <strong className="text-slate-300">{cancelled}</strong></span>
+                )}
+                {unknown > 0 && (
+                  <span className="text-amber-300 font-bold">Outcome Unknown: {unknown}</span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-300 font-mono">
+                <span className="inline-flex items-center gap-1">
+                  <Gauge size={12} className="text-[#C69A4C]" />
+                  Avg SMTP: <strong className="text-white">{performance?.avg_smtp_ms ? `${performance.avg_smtp_ms}ms` : '—'}</strong>
+                </span>
+                <span>
+                  Avg Wait: <strong className="text-white">{performance?.avg_interval_wait_ms ? `${(performance.avg_interval_wait_ms / 1000).toFixed(1)}s` : '5.0s'}</strong>
+                </span>
+                {performance?.last_successful_at && (
+                  <span>
+                    Last Sent: <strong className="text-emerald-300">{new Date(performance.last_successful_at).toLocaleTimeString()}</strong>
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -777,13 +1062,17 @@ export const SendingQueueView: React.FC = () => {
               action={
                 <Badge 
                   variant={
+                    !isDeviceOnline ? 'warning' :
                     syncStatus === 'failed' ? 'error' :
+                    isDailyLimitPaused ? 'warning' :
                     countdownSeconds > 0 ? 'warning' :
                     isRunning ? 'info' : 'neutral'
                   } 
                   dot
                 >
-                  {syncStatus === 'failed' ? 'Worker Offline' :
+                  {!isDeviceOnline ? 'Device Offline' :
+                   syncStatus === 'failed' ? 'Connection Lost' :
+                   isDailyLimitPaused ? 'Quota Cooldown' :
                    isQueueStepInFlight ? 'Transmitting TLS' :
                    countdownSeconds > 0 ? `Auto-Next (${countdownSeconds}s)` :
                    isRunning || isQueued ? 'Auto-Dispatching' : 'Queue Idle'}
@@ -941,102 +1230,29 @@ export const SendingQueueView: React.FC = () => {
         </div>
       </div>
 
-      {/* 6. Sequential Queue Buffer Table */}
-      <Card>
-        <CardHeader
-          title="Sequential Queue Buffer & Recipient Ledger"
-          subtitle="Ordered FIFO recipient records with persisted delivery outcomes"
-          action={
-            <div className="flex items-center gap-2">
-              {isLoadingRecipients && <SyncStatusPill label="Loading recipients..." />}
-              <Badge variant="navy" size="sm">
-                FIFO Sequence ({recipients.length})
-              </Badge>
-            </div>
-          }
+      {/* 6. Full Campaign Recipient Management (Paginated, Searchable, Add/Import/Delete, Attempt Audit) */}
+      {activeCampaign ? (
+        <CampaignRecipientsManager
+          campaign={activeCampaign}
+          onCampaignUpdated={async () => {
+            await refreshQueueBadge();
+            await loadQueueData(true);
+          }}
+          onStartBulkMail={handleStart}
+          onResolveOutcome={(recipient) => setResolvingRecipient(recipient)}
+          syncVersion={queueSyncVersion}
         />
-
-        <div className="overflow-x-auto -mx-4 sm:-mx-5">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-[#F8FAFC] text-[#64748B] font-semibold border-b border-[#CBD5E1] uppercase tracking-wider text-[11px]">
-              <tr>
-                <th className="py-2.5 px-4 sm:px-5">Seq #</th>
-                <th className="py-2.5 px-3">Recipient Name</th>
-                <th className="py-2.5 px-3">Email Address</th>
-                <th className="py-2.5 px-3">Attempts</th>
-                <th className="py-2.5 px-3">Status</th>
-                <th className="py-2.5 px-4 sm:px-5 text-right">Action / Timestamp</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#CBD5E1]">
-              {loading || isLoadingRecipients ? (
-                <TableSkeleton rows={5} columns={6} asTableRows />
-              ) : recipients.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="py-8 text-center text-[#64748B]">
-                    No recipient records found for this campaign.
-                  </td>
-                </tr>
-              ) : (
-                recipients.map((item, idx) => (
-                  <tr 
-                    key={item.id} 
-                    className={`hover:bg-[#F8FAFC]/80 transition-colors ${item.status === 'sending' ? 'bg-[#EBF3FC]/60 font-medium' : ''}`}
-                  >
-                    <td className="py-3 px-5 font-mono text-[11px] text-[#64748B]">
-                      #{idx + 1}
-                    </td>
-                    <td className="py-3 px-3 font-semibold text-[#172E58]">
-                      {item.recipient_name}
-                    </td>
-                    <td className="py-3 px-3 font-mono text-[11px] text-[#1E293B]">
-                      {item.recipient_email}
-                    </td>
-                    <td className="py-3 px-3 text-[#64748B] font-mono">
-                      {item.attempt_count}
-                    </td>
-                    <td className="py-3 px-3">
-                      {item.status === 'sent' && (
-                        <Badge variant="success" size="sm" dot>Accepted by SMTP</Badge>
-                      )}
-                      {item.status === 'sending' && (
-                        <Badge variant="info" size="sm" dot>Transmitting</Badge>
-                      )}
-                      {item.status === 'pending' && (
-                        <Badge variant="neutral" size="sm" dot>Pending</Badge>
-                      )}
-                      {item.status === 'failed' && (
-                        <Badge variant="error" size="sm" dot>Failed / 550</Badge>
-                      )}
-                      {item.status === 'outcome_unknown' && (
-                        <Badge variant="warning" size="sm" dot>Outcome Unknown</Badge>
-                      )}
-                    </td>
-                    <td className="py-3 px-5 text-right text-xs">
-                      {item.status === 'outcome_unknown' ? (
-                        <Button
-                          variant="gold"
-                          size="sm"
-                          onClick={() => setResolvingRecipient(item)}
-                          className="text-[11px] font-bold"
-                        >
-                          Resolve
-                        </Button>
-                      ) : item.sent_at ? (
-                        <span className="text-[#64748B] text-[11px]">
-                          {new Date(item.sent_at).toLocaleTimeString()}
-                        </span>
-                      ) : (
-                        <span className="text-slate-400 text-[11px]">Pending</span>
-                      )}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </Card>
+      ) : (
+        <Card>
+          <CardHeader
+            title="Campaign Recipient Management"
+            subtitle="Select or import a campaign above to inspect and manage its full recipient list"
+          />
+          <div className="py-8 text-center text-xs text-[#64748B]">
+            No active campaign selected.
+          </div>
+        </Card>
+      )}
 
       {/* 7. Persistent Queue Audit Trail */}
       {events.length > 0 && (
@@ -1186,6 +1402,25 @@ export const SendingQueueView: React.FC = () => {
           </div>
         </div>
       </Modal>
+
+      {/* Campaign Content Viewer / Pre-Send Editor / Remainder Revision Modal */}
+      {activeCampaign && (
+        <CampaignContentModal
+          isOpen={contentModalOpen}
+          onClose={() => setContentModalOpen(false)}
+          campaign={activeCampaign}
+          sampleRecipients={recipients}
+          initialEditMode={contentModalEditMode}
+          onCampaignUpdated={async (updatedCampaign) => {
+            setActiveCampaign(updatedCampaign);
+            if (updatedCampaign.id !== selectedCampaignId) {
+              setSelectedCampaignId(updatedCampaign.id);
+            }
+            await refreshQueueBadge();
+            await loadQueueData(true);
+          }}
+        />
+      )}
     </div>
   );
 };

@@ -8,6 +8,7 @@ import { Header } from './components/layout/Header';
 import { ToastContainer } from './components/common/ToastContainer';
 import { AdminLoginModal } from './components/auth/AdminLoginModal';
 import { ProtectedRoute, AuthRestorationScreen } from './components/auth/ProtectedRoute';
+import { OfflineStatusBanner } from './components/layout/OfflineStatusBanner';
 import { Card } from './components/common/Card';
 import { Button } from './components/common/Button';
 import { getSafeRedirectTarget } from './routes/routeConfig';
@@ -105,6 +106,7 @@ function MainAppShell() {
 
         {/* Section View Container */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto min-w-0">
+          <OfflineStatusBanner />
           <div key={activeSection} className="snpsu-page-enter">
             <Outlet />
           </div>

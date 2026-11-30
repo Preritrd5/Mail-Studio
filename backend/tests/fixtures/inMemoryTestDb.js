@@ -35,6 +35,7 @@ export function createTestFixturesState(seedMode = 'empty') {
       queue_worker_state: [baseWorkerState],
       queue_events: [],
       app_settings: [],
+      sender_quota_state: [],
     };
   }
 
@@ -338,6 +339,7 @@ export function createTestFixturesState(seedMode = 'empty') {
     queue_worker_state: [baseWorkerState],
     queue_events: [],
     app_settings: [],
+    sender_quota_state: [],
   };
 }
 
@@ -784,17 +786,24 @@ export function createTestSupabaseClient(seedMode = 'empty') {
       }
 
       if (fnName === 'claim_next_queue_recipient') {
+        const nowIso = new Date().toISOString();
+        const blockedQuota = (store.sender_quota_state || []).find(
+          (q) => q.is_quota_blocked && (!q.next_eligible_send_at || q.next_eligible_send_at > nowIso)
+        );
+        if (blockedQuota) {
+          return { data: { has_work: false, quota_blocked: true }, error: null };
+        }
         const eligibleCampaign = store.campaigns
           .filter((c) => ['running', 'queued'].includes(c.status) && c.campaign_type === 'bulk' && c.pending_count > 0)
           .sort((a, b) => (a.status === 'running' ? -1 : 1))[0];
         if (!eligibleCampaign) return { data: { has_work: false }, error: null };
-        if (eligibleCampaign.status === 'queued') {
+        if (eligibleCampaign.status === 'queued' || !eligibleCampaign.snapshot_locked_at) {
           eligibleCampaign.status = 'running';
-          eligibleCampaign.started_at = eligibleCampaign.started_at || new Date().toISOString();
+          eligibleCampaign.started_at = eligibleCampaign.started_at || nowIso;
+          eligibleCampaign.snapshot_locked_at = eligibleCampaign.snapshot_locked_at || nowIso;
         }
         const recip = store.campaign_recipients.find((r) => r.campaign_id === eligibleCampaign.id && r.status === 'pending');
         if (!recip) return { data: { has_work: false }, error: null };
-        const nowIso = new Date().toISOString();
         recip.status = 'sending';
         recip.attempt_count = (recip.attempt_count || 0) + 1;
         recip.claimed_at = nowIso;

@@ -1484,4 +1484,64 @@ CREATE INDEX IF NOT EXISTS idx_queue_worker_state_current_campaign_id ON public.
 CREATE INDEX IF NOT EXISTS idx_queue_worker_state_current_recipient_id ON public.queue_worker_state(current_recipient_id);
 CREATE INDEX IF NOT EXISTS idx_queue_worker_state_current_attempt_id ON public.queue_worker_state(current_attempt_id);
 
+-- Phase 11: Bulk Campaign Editing, Quota Management & Attempt Duration Telemetry
+ALTER TABLE public.campaigns DROP CONSTRAINT IF EXISTS campaigns_status_check;
+ALTER TABLE public.campaigns
+  ADD CONSTRAINT campaigns_status_check CHECK (
+    status IN ('draft', 'ready', 'queued', 'running', 'paused', 'paused_daily_limit', 'needs_review', 'completed', 'cancelled', 'failed')
+  );
+
+ALTER TABLE public.campaigns
+  ADD COLUMN IF NOT EXISTS html_content TEXT,
+  ADD COLUMN IF NOT EXISTS text_content TEXT,
+  ADD COLUMN IF NOT EXISTS content_version INTEGER NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS snapshot_locked_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS pause_reason TEXT,
+  ADD COLUMN IF NOT EXISTS quota_blocked_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS next_eligible_send_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS cancelled_count INTEGER NOT NULL DEFAULT 0 CHECK (cancelled_count >= 0);
+
+ALTER TABLE public.campaign_recipients ADD COLUMN IF NOT EXISTS deferred_reason TEXT;
+
+ALTER TABLE public.email_attempts
+  ADD COLUMN IF NOT EXISTS claim_duration_ms INTEGER,
+  ADD COLUMN IF NOT EXISTS render_duration_ms INTEGER,
+  ADD COLUMN IF NOT EXISTS smtp_duration_ms INTEGER,
+  ADD COLUMN IF NOT EXISTS finalize_duration_ms INTEGER,
+  ADD COLUMN IF NOT EXISTS total_duration_ms INTEGER,
+  ADD COLUMN IF NOT EXISTS interval_wait_ms INTEGER;
+
+CREATE TABLE IF NOT EXISTS public.sender_quota_state (
+  sender_email TEXT PRIMARY KEY,
+  provider_type TEXT NOT NULL DEFAULT 'gmail_standard' CHECK (
+    provider_type IN ('gmail_standard', 'google_workspace', 'trial_restricted', 'custom_smtp')
+  ),
+  daily_limit INTEGER NOT NULL DEFAULT 500 CHECK (daily_limit >= 1),
+  window_hours INTEGER NOT NULL DEFAULT 24 CHECK (window_hours >= 1),
+  is_quota_blocked BOOLEAN NOT NULL DEFAULT false,
+  blocked_reason TEXT,
+  last_smtp_response TEXT,
+  quota_blocked_at TIMESTAMPTZ,
+  next_eligible_send_at TIMESTAMPTZ,
+  is_estimated_reset BOOLEAN NOT NULL DEFAULT true,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
+);
+
+ALTER TABLE public.sender_quota_state ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "sender_quota_state_select" ON public.sender_quota_state;
+CREATE POLICY "sender_quota_state_select"
+  ON public.sender_quota_state FOR SELECT
+  TO authenticated
+  USING (public.is_admin(auth.uid()));
+
+DROP POLICY IF EXISTS "sender_quota_state_write" ON public.sender_quota_state;
+CREATE POLICY "sender_quota_state_write"
+  ON public.sender_quota_state FOR ALL
+  TO authenticated
+  USING (public.is_admin(auth.uid()))
+  WITH CHECK (public.is_admin(auth.uid()));
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.sender_quota_state TO service_role, authenticated;
+
 COMMIT;

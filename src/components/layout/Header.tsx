@@ -13,6 +13,7 @@ import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { NavigationSection } from '../../types';
 import { useAnimatedPresence } from '../../hooks/useAnimatedPresence';
+import { InstallPwaButton } from './OfflineStatusBanner';
 
 const sectionMeta: Record<NavigationSection, { title: string; breadcrumb: string; subtitle: string }> = {
   dashboard: {
@@ -181,6 +182,8 @@ export const Header: React.FC = () => {
 
         {/* Right: Quick actions & Authentication / Profile */}
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          <InstallPwaButton />
+
           {/* Notifications bell */}
           <button
             type="button"

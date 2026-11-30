@@ -1,13 +1,25 @@
 import nodemailer from 'nodemailer';
 import { config } from '../config/env.js';
+import { classifySmtpError } from './quotaService.js';
 
 let transporterInstance = null;
+let transporterKey = '';
 
 /**
- * Creates or retrieves the singleton reusable Nodemailer transporter
+ * Creates or retrieves the singleton reusable Nodemailer transporter.
+ * Keeps a persistent pooled TLS connection open across sequential bulk emails
+ * so 591+ recipients never waste ~1-2s per message repeating TCP/TLS/AUTH handshakes.
  */
 export function getSmtpTransporter() {
-  if (!transporterInstance) {
+  const desiredKey = `${config.gmailUser || ''}:${Boolean(config.gmailAppPassword)}`;
+  if (!transporterInstance || (typeof transporterInstance._isCustomMock !== 'boolean' && transporterKey !== desiredKey)) {
+    if (transporterInstance && typeof transporterInstance.close === 'function') {
+      try {
+        transporterInstance.close();
+      } catch {
+        // Ignore close error on stale pool
+      }
+    }
     transporterInstance = nodemailer.createTransport({
       host: 'smtp.gmail.com',
       port: 465,
@@ -20,20 +32,41 @@ export function getSmtpTransporter() {
         rejectUnauthorized: true, // Strict certificate validation enabled
       },
       pool: true,
-      maxConnections: 3,
-      maxMessages: 100,
+      maxConnections: 1, // Strict sequential sender keeps 1 warm persistent connection
+      maxMessages: 500,
       socketTimeout: 15000,
       connectionTimeout: 10000,
+      greetingTimeout: 10000,
     });
+    transporterKey = desiredKey;
   }
   return transporterInstance;
+}
+
+/**
+ * Gracefully closes the pooled SMTP transporter on worker shutdown.
+ */
+export function closeSmtpTransporter() {
+  if (transporterInstance && typeof transporterInstance.close === 'function') {
+    try {
+      transporterInstance.close();
+    } catch {
+      // Ignore shutdown error
+    }
+  }
+  transporterInstance = null;
+  transporterKey = '';
 }
 
 /**
  * Sets a custom or mocked transporter (used in automated testing)
  */
 export function setSmtpTransporter(customTransporter) {
+  if (customTransporter) {
+    customTransporter._isCustomMock = true;
+  }
   transporterInstance = customTransporter;
+  transporterKey = 'custom_mock';
 }
 
 /**
@@ -145,39 +178,61 @@ export async function sendEmailViaSmtp({ to, toName, subject, html, text }) {
     text_bytes: text ? Buffer.byteLength(text, 'utf8') : 0,
   };
 
+  const smtpStartMs = Date.now();
   try {
     const info = await transporter.sendMail(mailOptions);
-    
+    const smtpDurationMs = Date.now() - smtpStartMs;
+
     // Case A: Accepted by SMTP
     return {
       success: true,
       messageId: info.messageId || `msg_${Date.now()}`,
       response: info.response || '250 2.0.0 OK',
       outcomeType: 'sent',
+      errorCategory: null,
+      smtpDurationMs,
       mimeDiagnostics,
     };
   } catch (err) {
-    const errMessage = err.message || '';
-    const isTimeout = /timeout|ECONNRESET|ETIMEDOUT|EPIPE|closed/i.test(errMessage);
+    const smtpDurationMs = Date.now() - smtpStartMs;
+    const classified = classifySmtpError(err);
 
-    if (isTimeout) {
+    if (classified.isQuotaLimit) {
+      console.warn(`[SMTP Service] Daily sending quota limit detected: ${classified.reason}`);
+      return {
+        success: false,
+        outcomeType: 'quota_blocked',
+        errorCategory: classified.category,
+        isQuotaLimit: true,
+        failureReason: classified.reason,
+        rawResponse: String(err?.response || err?.message || ''),
+        smtpDurationMs,
+        mimeDiagnostics,
+      };
+    }
+
+    if (classified.outcomeType === 'outcome_unknown') {
       // Case C: Uncertain outcome (e.g., connection lost after DATA command was sent)
       // Must NOT be blindly retried automatically
-      console.warn(`[SMTP Service] Uncertain transmission outcome for recipient [masked]: ${errMessage}`);
+      console.warn(`[SMTP Service] Uncertain transmission outcome for recipient [masked]: ${err.message || classified.reason}`);
       return {
         success: false,
         outcomeType: 'outcome_unknown',
-        failureReason: `Connection dropped during SMTP handshake or DATA transmission: ${errMessage}`,
+        errorCategory: classified.category,
+        failureReason: classified.reason,
+        smtpDurationMs,
         mimeDiagnostics,
       };
     }
 
     // Case B: Explicit SMTP rejection (5xx, authentication, or syntax error)
-    console.warn(`[SMTP Service] Explicit SMTP rejection for recipient [masked]: ${errMessage}`);
+    console.warn(`[SMTP Service] Explicit SMTP rejection for recipient [masked]: ${classified.reason}`);
     return {
       success: false,
       outcomeType: 'failed',
-      failureReason: errMessage,
+      errorCategory: classified.category,
+      failureReason: classified.reason,
+      smtpDurationMs,
       mimeDiagnostics,
     };
   }

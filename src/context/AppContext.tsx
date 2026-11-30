@@ -15,6 +15,7 @@ import { TemplateService, STANDARD_PLACEHOLDERS } from '../services/templateServ
 import { queueService, QueueCampaign, QueueStepResult, WorkerHealth } from '../services/queueService';
 import { useAuth } from './AuthContext';
 import { getPathForSection, getSectionFromPathname } from '../routes/routeConfig';
+import { notifyQueueMilestone } from '../services/pwaService';
 
 export interface DataLoadState {
   status: 'idle' | 'loading' | 'loaded' | 'empty' | 'auth_required' | 'error';
@@ -99,13 +100,17 @@ interface AppContextType {
   retryActivityLog: (id: string) => void;
   campaigns: CampaignSummary[];
 
-  // Real Queue Summary & Automatic 5-Second Dispatcher (works across all tabs & Vercel Serverless)
+  // Real Queue Summary, Offline Distinction & Automatic Dispatcher
   queueState: QueueState;
   queueSyncVersion: number;
   isAutoDispatching: boolean;
   isQueueStepInFlight: boolean;
   autoCountdownSeconds: number;
   lastQueueStepResult: QueueStepResult | null;
+  isDeviceOnline: boolean;
+  justReconnected: boolean;
+  lastSyncedAt: string | null;
+  isBackendWorkerActive: boolean;
   refreshQueueBadge: () => Promise<void>;
   triggerImmediateQueueStep: () => Promise<QueueStepResult | null>;
   startQueue: () => void;
@@ -234,6 +239,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [autoCountdownSeconds, setAutoCountdownSeconds] = useState<number>(0);
   const [lastQueueStepResult, setLastQueueStepResult] = useState<QueueStepResult | null>(null);
   const [autoRetryNonce, setAutoRetryNonce] = useState<number>(0);
+  const [isDeviceOnline, setIsDeviceOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+  );
+  const [justReconnected, setJustReconnected] = useState<boolean>(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   const isStepInFlightRef = useRef<boolean>(false);
   const serverClockOffsetMsRef = useRef<number>(0);
@@ -334,9 +344,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setIsDeviceOnline(false);
+      return;
+    }
+
     try {
       const status = await queueService.getStatus();
       if (!isAppMountedRef.current) return;
+
+      setIsDeviceOnline(true);
+      setLastSyncedAt(status.server_timestamp || new Date().toISOString());
 
       if (status.server_timestamp) {
         const parsedServer = Date.parse(status.server_timestamp);
@@ -370,22 +388,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (c) => (c.status === 'queued' || c.status === 'running') && (c.pending_count || 0) > 0
       );
 
-      // Announce batch completion automatically when an active auto-dispatched queue reaches 0 pending
+      // Announce batch milestones (completed, quota-paused, or outcome audit) automatically
       if (hadActiveBulkRef.current && !hasRunningOrQueued) {
+        const quotaPausedBatch = activeCampaigns.find((c) => c.status === 'paused_daily_limit');
         const completedBatch = activeCampaigns.find((c) => c.status === 'completed' && c.total_recipients > 0);
         const needsReviewBatch = activeCampaigns.find((c) => c.status === 'needs_review');
-        if (needsReviewBatch) {
+
+        if (quotaPausedBatch) {
+          addToast({
+            type: 'warning',
+            title: 'Daily Sending Limit Reached',
+            message: `"${quotaPausedBatch.campaign_name}" paused with ${quotaPausedBatch.pending_count} remaining recipient(s) preserved until quota cooldown resets.`,
+          });
+          notifyQueueMilestone(
+            'Daily Sending Limit Reached',
+            `"${quotaPausedBatch.campaign_name}" paused safely (${quotaPausedBatch.pending_count} preserved).`
+          );
+        } else if (needsReviewBatch) {
           addToast({
             type: 'warning',
             title: 'Queue Paused for Outcome Audit',
             message: `"${needsReviewBatch.campaign_name}" encountered an uncertain SMTP response and paused for administrator review.`,
           });
+          notifyQueueMilestone(
+            'Campaign Needs Review',
+            `"${needsReviewBatch.campaign_name}" requires SMTP outcome review.`
+          );
         } else if (completedBatch && pendingCount === 0) {
           addToast({
             type: 'success',
             title: 'Campaign Completed',
             message: `All queued recipients in "${completedBatch.campaign_name}" have been dispatched automatically.`,
           });
+          notifyQueueMilestone(
+            'Campaign Completed',
+            `"${completedBatch.campaign_name}" finished dispatching.`
+          );
         }
       }
       hadActiveBulkRef.current = hasRunningOrQueued;
@@ -409,8 +447,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         items: [],
       });
       setQueueSyncVersion((v) => v + 1);
-    } catch {
+    } catch (err: any) {
       if (!isAppMountedRef.current) return;
+      const isNetworkFailure =
+        err?.code === 'NETWORK_UNAVAILABLE' ||
+        err?.code === 'REQUEST_TIMEOUT' ||
+        err?.status === 0 ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+        /failed to fetch|network/i.test(String(err?.message || ''));
+
+      if (isNetworkFailure) {
+        setIsDeviceOnline(false);
+        return;
+      }
       setQueueState(EMPTY_QUEUE_STATE);
     }
   }, [userId, addToast]);
@@ -457,11 +506,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const hasActiveQueuedWork = queueCampaigns.some(
     (c) => (c.status === 'queued' || c.status === 'running') && (c.pending_count || 0) > 0
   );
-  const isDedicatedWorkerRunning =
-    queueWorker?.dispatch_mode === 'dedicated_worker' &&
-    Boolean(queueWorker?.healthy) &&
-    (queueWorker?.seconds_since_heartbeat ?? 999) <= 12;
+  const isDedicatedWorkerRunning = Boolean(
+    (queueWorker?.dispatch_mode === 'dedicated_worker' || queueWorker?.background_worker_active) &&
+      queueWorker?.healthy &&
+      (queueWorker?.seconds_since_heartbeat ?? 999) <= 25
+  );
+  const isBackendWorkerActive = isDedicatedWorkerRunning;
   const isAutoDispatching = Boolean(userId && hasActiveQueuedWork);
+
+  // Accurate browser online/offline listeners with seamless server re-sync on reconnect
+  useEffect(() => {
+    const handleOffline = () => {
+      setIsDeviceOnline(false);
+      setJustReconnected(false);
+    };
+    const handleOnline = () => {
+      setIsDeviceOnline(true);
+      setJustReconnected(true);
+      if (userId) {
+        void refreshQueueBadge();
+      }
+      window.setTimeout(() => {
+        if (isAppMountedRef.current) setJustReconnected(false);
+      }, 6000);
+    };
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [userId, refreshQueueBadge]);
 
   // Live 5-second interval countdown ticker (available to all views)
   useEffect(() => {
@@ -480,16 +555,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => window.clearInterval(timer);
   }, [queueWorker?.next_send_allowed_at]);
 
-  // Automatic 5-second sequential dispatcher across all app sections (Vercel Serverless + Local API)
+  // Background queue observer / serverless fallback dispatcher
   useEffect(() => {
-    if (!userId || !hasActiveQueuedWork) return;
+    if (!userId || !hasActiveQueuedWork || !isDeviceOnline) return;
 
-    // If a standalone local CLI worker is freshly driving the queue, only sync status periodically
+    // When persistent server/CLI worker is running, browser only syncs status without driving SMTP
     if (isDedicatedWorkerRunning) {
       const pollId = window.setTimeout(() => {
         void refreshQueueBadge();
-      }, 2500);
+      }, 3000);
       return () => window.clearTimeout(pollId);
+    }
+
+    if (lastQueueStepResult?.status === 'quota_blocked' || queueWorker?.quota?.is_cooldown_active) {
+      return;
     }
 
     let waitMs = 120;
@@ -508,9 +587,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => window.clearTimeout(timerId);
   }, [
     userId,
+    isDeviceOnline,
     hasActiveQueuedWork,
     isDedicatedWorkerRunning,
     queueWorker?.next_send_allowed_at,
+    queueWorker?.quota?.is_cooldown_active,
     queueSyncVersion,
     autoRetryNonce,
     lastQueueStepResult?.status,
@@ -805,6 +886,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isQueueStepInFlight,
         autoCountdownSeconds,
         lastQueueStepResult,
+        isDeviceOnline,
+        justReconnected,
+        lastSyncedAt,
+        isBackendWorkerActive,
         refreshQueueBadge,
         triggerImmediateQueueStep: executeAutoQueueStep,
         startQueue: notifyUseBackendQueue,

@@ -5,6 +5,8 @@ import { computePayloadHash, acquireIdempotencyLock, releaseIdempotencyLock } fr
 import { initializeIndividualEmailRecords, finalizeEmailRecords } from '../repositories/emailRepository.js';
 import { sendEmailViaSmtp } from './smtpService.js';
 import { smtpDispatchCoordinator } from './smtpDispatchCoordinator.js';
+import { quotaService } from './quotaService.js';
+import { config } from '../config/env.js';
 
 /**
  * High-level service executing individual email dispatch
@@ -99,6 +101,24 @@ export async function executeSendIndividualEmail(rawPayload, user, admin = null)
     text_content: finalText,
   });
 
+  // Check global sender-level quota block before creating/locking individual email attempts
+  const activeQuota = await quotaService.getSenderQuotaState(config.gmailUser || 'unconfigured').catch(() => null);
+  if (activeQuota?.is_cooldown_active) {
+    return {
+      statusCode: 429,
+      body: {
+        success: false,
+        status: 'quota_blocked',
+        message: 'Daily sending limit reached on authenticated sender account.',
+        error: {
+          code: 'QUOTA_COOLDOWN_ACTIVE',
+          reason: activeQuota.blocked_reason || 'Daily sending limit reached.',
+          next_eligible_send_at: activeQuota.next_eligible_send_at,
+        },
+      },
+    };
+  }
+
   // 4. Acquire Idempotency Lock
   const userId = user?.id || '00000000-0000-0000-0000-000000000000';
   const adminActorId = admin?.id || user?.id || null;
@@ -179,6 +199,43 @@ export async function executeSendIndividualEmail(rawPayload, user, admin = null)
   console.info(
     `[EmailService] Dispatch audit | corr=${correlationId} template_id=${resolvedTemplateId || 'none'} version=${resolvedTemplateVersion || 'none'} outcome=${smtpResult.outcomeType} html_bytes=${smtpResult.mimeDiagnostics?.html_bytes || 0} text_bytes=${smtpResult.mimeDiagnostics?.text_bytes || 0} inline_logo=${Boolean(smtpResult.mimeDiagnostics?.has_inline_logo)}`
   );
+
+  // If provider daily quota exceeded during individual send, block sender & return explicit 429
+  if (smtpResult.outcomeType === 'quota_blocked' || smtpResult.isQuotaLimit) {
+    const blockedState = await quotaService.recordQuotaBlock({
+      senderEmail: config.gmailUser || 'unconfigured',
+      reason: smtpResult.failureReason,
+      smtpResponse: smtpResult.rawResponse || smtpResult.failureReason,
+    });
+    await finalizeEmailRecords({
+      campaignId,
+      recipientId,
+      attemptId,
+      outcomeType: 'failed',
+      smtpMessageId: null,
+      failureReason: blockedState.blocked_reason,
+      storedInDb,
+    });
+    return {
+      statusCode: 429,
+      body: {
+        success: false,
+        status: 'quota_blocked',
+        message: 'Daily sending limit reached on authenticated sender account.',
+        error: {
+          code: 'DAILY_QUOTA_EXCEEDED',
+          reason: blockedState.blocked_reason,
+          next_eligible_send_at: blockedState.next_eligible_send_at,
+        },
+        data: {
+          correlation_id: correlationId,
+          campaign_id: campaignId,
+          recipient_id: recipientId,
+          attempt_id: attemptId,
+        },
+      },
+    };
+  }
 
   // 7. Finalize Database Audit Records
   await finalizeEmailRecords({

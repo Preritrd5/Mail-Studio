@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { 
   UploadCloud, 
   FileSpreadsheet, 
@@ -22,7 +23,14 @@ import {
   ChevronRight,
   ExternalLink,
   Sparkles,
-  Database
+  Database,
+  Edit3,
+  FileCode2,
+  FileText,
+  Play,
+  Users,
+  Eye,
+  Clock
 } from 'lucide-react';
 import { Card, CardHeader } from '../components/common/Card';
 import { Button } from '../components/common/Button';
@@ -31,18 +39,52 @@ import { Input } from '../components/common/Input';
 import { Modal } from '../components/common/Modal';
 import { StateNotice } from '../components/common/StateNotice';
 import { EmailPreviewFrame } from '../components/common/EmailPreviewFrame';
+import { BlockBasedEditor } from '../components/templates/BlockBasedEditor';
 import { TableSkeleton, ProgressIndicator, SyncStatusPill } from '../components/common/Loading';
 import { useApp } from '../context/AppContext';
 import { useAuth } from '../context/AuthContext';
 import { ExportService } from '../services/exportService';
 import { ImportService } from '../services/importService';
+import { renderBlocksToHtml, renderBlocksToText } from '../services/templateHtmlGenerator';
+import { parseHtmlToBlocks } from '../services/templateHtmlParser';
+import { IndexedDbDraftStore } from '../services/indexedDbDraftStore';
 import { 
   ImportBatchRecord, 
   ImportBatchRowRecord, 
-  ImportValidationStatus 
+  ImportValidationStatus,
+  EmailBlock
 } from '../types';
 
 const STORAGE_ACTIVE_BATCH_KEY = 'snpsunexus_active_import_batch_id';
+
+function formatBulkEta(recipientCount: number): string {
+  if (!recipientCount || recipientCount <= 0) return '0s';
+  // ~5s mandatory wait between completions + ~350ms pooled SMTP
+  const totalSec = Math.max(0, Math.round(recipientCount * 5.35 - 5));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) return `~${hrs}h ${mins}m`;
+  if (mins > 0) return `~${mins}m ${secs}s`;
+  return `~${secs}s`;
+}
+
+function personalizePreviewValue(
+  raw: string,
+  sampleName: string,
+  sampleEmail: string,
+  campaignTitle: string
+): string {
+  return String(raw || '')
+    .replace(/\{\{\s*recipient_name\s*\}\}/gi, sampleName || 'Recipient')
+    .replace(/\{\{\s*recipient_email\s*\}\}/gi, sampleEmail || 'recipient@example.com')
+    .replace(/\{\{\s*campaign_name\s*\}\}/gi, campaignTitle || 'SNPSUNEXUS Campaign')
+    .replace(/\{\{\s*organization_name\s*\}\}/gi, 'SNPSUNEXUS')
+    .replace(/\{\{\s*brand_name\s*\}\}/gi, 'SNPSUNEXUS')
+    .replace(/\{\{\s*institution_name\s*\}\}/gi, 'SNPSUNEXUS')
+    .replace(/\{\{\s*current_year\s*\}\}/gi, String(new Date().getFullYear()))
+    .replace(/\{\{\s*system_date\s*\}\}/gi, new Date().toISOString().split('T')[0]);
+}
 
 const BULK_IMPORT_SUPPORTED_KEYS = new Set([
   'recipient_name',
@@ -88,8 +130,17 @@ function extractUnavailableTemplatePlaceholders(template: {
 }
 
 export const BulkImportView: React.FC = () => {
-  const { templates, templateLoadState, refreshTemplates, navigateTo, addToast } = useApp();
+  const {
+    templates,
+    templateLoadState,
+    refreshTemplates,
+    navigateTo,
+    addToast,
+    refreshQueueBadge,
+    triggerImmediateQueueStep,
+  } = useApp();
   const { user, isLoading: isAuthLoading } = useAuth();
+  const navigate = useNavigate();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Active step (1 to 6)
@@ -139,17 +190,26 @@ export const BulkImportView: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isUpdatingSelection, setIsUpdatingSelection] = useState<boolean>(false);
 
-  // Step 5: Campaign Staging Configuration
+  // Step 5: Campaign Staging Configuration & Editable Content
   const [campaignTitle, setCampaignTitle] = useState<string>('Recipient Notification Campaign');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
+  const [campaignSubject, setCampaignSubject] = useState<string>('');
+  const [campaignHtml, setCampaignHtml] = useState<string>('');
+  const [campaignText, setCampaignText] = useState<string>('');
+  const [campaignBlocks, setCampaignBlocks] = useState<EmailBlock[]>([]);
+  const [contentEditorMode, setContentEditorMode] = useState<'blocks' | 'html' | 'text'>('blocks');
+  const [hasCustomEdits, setHasCustomEdits] = useState<boolean>(false);
+  const [draftRestored, setDraftRestored] = useState<boolean>(false);
 
   // Step 6: Confirmation & Commit
   const [isConfirmationModalOpen, setIsConfirmationModalOpen] = useState<boolean>(false);
   const [isCommitting, setIsCommitting] = useState<boolean>(false);
+  const [commitActionMode, setCommitActionMode] = useState<'ready' | 'start'>('ready');
   const [committedResult, setCommittedResult] = useState<{
     campaign_id: string;
     recipients_count: number;
     idempotent_replay: boolean;
+    startedImmediately?: boolean;
   } | null>(null);
 
   // Active templates (excluding archived)
@@ -160,22 +220,124 @@ export const BulkImportView: React.FC = () => {
   // Set or synchronize selected template if none or previously selected template was deleted
   useEffect(() => {
     const stillExists = activeTemplates.some((t) => t.id === selectedTemplateId);
-    if ((!selectedTemplateId || !stillExists) && activeTemplates.length > 0) {
+    if (!selectedTemplateId && activeTemplates.length > 0 && !hasCustomEdits) {
       setSelectedTemplateId(activeTemplates[0].id);
-    } else if (selectedTemplateId && activeTemplates.length === 0) {
-      setSelectedTemplateId('');
+    } else if (selectedTemplateId && !stillExists && activeTemplates.length > 0 && selectedTemplateId !== 'custom') {
+      setSelectedTemplateId(activeTemplates[0].id);
+    } else if (selectedTemplateId && selectedTemplateId !== 'custom' && activeTemplates.length === 0) {
+      setSelectedTemplateId('custom');
     }
-  }, [activeTemplates, selectedTemplateId]);
+  }, [activeTemplates, selectedTemplateId, hasCustomEdits]);
 
   // Selected template object
   const selectedTemplate = useMemo(() => {
+    if (selectedTemplateId === 'custom') return null;
     return activeTemplates.find((t) => t.id === selectedTemplateId) || null;
   }, [activeTemplates, selectedTemplateId]);
 
-  // Detect placeholders in selected template that are not supplied by the 2-column import schema
+  // Sync template content into editable Step 5 fields when admin picks a template cleanly
+  const applyTemplateToCampaignEditor = (tpl: typeof selectedTemplate) => {
+    if (!tpl) return;
+    const html = tpl.html_content || (tpl.contentPreview ? `<p>${tpl.contentPreview}</p>` : '');
+    const text = tpl.text_content || tpl.contentPreview || '';
+    setCampaignSubject(tpl.subject || 'SNPSUNEXUS Notification');
+    setCampaignHtml(html);
+    setCampaignText(text);
+    setCampaignBlocks(parseHtmlToBlocks(html).blocks || []);
+    setHasCustomEdits(false);
+  };
+
+  useEffect(() => {
+    if (selectedTemplate && !hasCustomEdits && !campaignHtml && !campaignSubject) {
+      applyTemplateToCampaignEditor(selectedTemplate);
+    }
+  }, [selectedTemplate, hasCustomEdits, campaignHtml, campaignSubject]);
+
+  // Restore locally persisted campaign content draft per batch & account
+  useEffect(() => {
+    if (!user?.id || !activeBatch?.id) return;
+    let active = true;
+    const draftKey = `bulk_campaign_content_${activeBatch.id}`;
+    IndexedDbDraftStore.loadDraft<{
+      campaignTitle: string;
+      selectedTemplateId: string;
+      campaignSubject: string;
+      campaignHtml: string;
+      campaignText: string;
+      hasCustomEdits: boolean;
+    }>(user.id, draftKey).then((saved) => {
+      if (!active || !saved?.value) return;
+      const v = saved.value;
+      setCampaignTitle(v.campaignTitle || 'Recipient Notification Campaign');
+      if (v.selectedTemplateId) setSelectedTemplateId(v.selectedTemplateId);
+      setCampaignSubject(v.campaignSubject || '');
+      setCampaignHtml(v.campaignHtml || '');
+      setCampaignText(v.campaignText || '');
+      if (v.campaignHtml) {
+        setCampaignBlocks(parseHtmlToBlocks(v.campaignHtml).blocks || []);
+      }
+      setHasCustomEdits(Boolean(v.hasCustomEdits));
+      setDraftRestored(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [user?.id, activeBatch?.id]);
+
+  // Auto-save campaign staging edits to IndexedDB (TTL 7 days, cleared on logout/commit)
+  useEffect(() => {
+    if (!user?.id || !activeBatch?.id || committedResult) return;
+    const timer = window.setTimeout(() => {
+      const draftKey = `bulk_campaign_content_${activeBatch.id}`;
+      void IndexedDbDraftStore.saveDraft(user.id, draftKey, {
+        campaignTitle,
+        selectedTemplateId,
+        campaignSubject,
+        campaignHtml,
+        campaignText,
+        hasCustomEdits,
+      });
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [user?.id, activeBatch?.id, committedResult, campaignTitle, selectedTemplateId, campaignSubject, campaignHtml, campaignText, hasCustomEdits]);
+
+  // Detect placeholders in edited campaign content that are not supplied by the 2-column import schema
   const unavailableTemplatePlaceholders = useMemo(() => {
-    return extractUnavailableTemplatePlaceholders(selectedTemplate);
-  }, [selectedTemplate]);
+    return extractUnavailableTemplatePlaceholders({
+      subject: campaignSubject || selectedTemplate?.subject,
+      html_content: campaignHtml || selectedTemplate?.html_content,
+      text_content: campaignText || selectedTemplate?.text_content,
+    });
+  }, [campaignSubject, campaignHtml, campaignText, selectedTemplate]);
+
+  // Sample recipient from staged rows for live personalized preview
+  const samplePreviewRecipient = useMemo(() => {
+    const picked =
+      stagedRows.find((r) => r.is_selected && r.validation_status === 'valid') ||
+      stagedRows[0];
+    return {
+      name: picked?.recipient_name || 'Priya Sharma',
+      email: picked?.recipient_email || 'recipient@example.com',
+    };
+  }, [stagedRows]);
+
+  const livePersonalizedSubject = useMemo(() => {
+    return personalizePreviewValue(
+      campaignSubject || selectedTemplate?.subject || '',
+      samplePreviewRecipient.name,
+      samplePreviewRecipient.email,
+      campaignTitle
+    );
+  }, [campaignSubject, selectedTemplate?.subject, samplePreviewRecipient, campaignTitle]);
+
+  const livePersonalizedHtml = useMemo(() => {
+    return personalizePreviewValue(
+      campaignHtml || selectedTemplate?.html_content || '',
+      samplePreviewRecipient.name,
+      samplePreviewRecipient.email,
+      campaignTitle
+    );
+  }, [campaignHtml, selectedTemplate?.html_content, samplePreviewRecipient, campaignTitle]);
 
   // Extra columns detected beyond mapped Name & Email columns
   const liveIgnoredColumns = useMemo(() => {
@@ -441,22 +603,50 @@ export const BulkImportView: React.FC = () => {
     }
   };
 
-  // Step 6: Commit Campaign Creation
-  const handleConfirmCommit = async () => {
-    if (!activeBatch?.id || !selectedTemplateId) return;
+  // Step 6: Commit Campaign Creation (either as Ready or Save & Start Bulk Mail)
+  const handleConfirmCommit = async (startImmediately = false) => {
+    if (!activeBatch?.id) return;
+    if (!campaignTitle.trim()) {
+      addToast({ type: 'warning', title: 'Missing Title', message: 'Enter a campaign title before saving.' });
+      return;
+    }
+    const finalSubject = (campaignSubject || selectedTemplate?.subject || '').trim();
+    const finalHtml = campaignHtml || selectedTemplate?.html_content || '';
+    const finalText = campaignText || selectedTemplate?.text_content || '';
 
+    if (!finalSubject) {
+      addToast({ type: 'warning', title: 'Missing Subject', message: 'Enter an email subject line before committing.' });
+      return;
+    }
+    if (!finalHtml.trim() && !finalText.trim()) {
+      addToast({ type: 'warning', title: 'Missing Content', message: 'Provide email HTML or text content before committing.' });
+      return;
+    }
+
+    setCommitActionMode(startImmediately ? 'start' : 'ready');
     setIsCommitting(true);
     const idempotencyKey = `snpsunexus_commit_${activeBatch.id}_${Date.now()}`;
 
     try {
       const res = await ImportService.commitImport(activeBatch.id, {
         campaignName: campaignTitle.trim(),
-        templateId: selectedTemplateId,
+        templateId: selectedTemplateId && selectedTemplateId !== 'custom' ? selectedTemplateId : null,
         idempotencyKey,
+        subject: finalSubject,
+        html_content: finalHtml,
+        text_content: finalText,
+        blocks: campaignBlocks.length > 0 ? campaignBlocks : undefined,
+        startImmediately,
       });
 
       if (res.success && res.campaign_id) {
-        setCommittedResult(res);
+        if (user?.id) {
+          void IndexedDbDraftStore.removeDraft(user.id, `bulk_campaign_content_${activeBatch.id}`);
+        }
+        setCommittedResult({
+          ...res,
+          startedImmediately: startImmediately,
+        });
         setActiveBatch((prev) =>
           prev
             ? {
@@ -468,11 +658,20 @@ export const BulkImportView: React.FC = () => {
         );
         localStorage.removeItem(STORAGE_ACTIVE_BATCH_KEY);
         setIsConfirmationModalOpen(false);
+        await refreshQueueBadge();
+
         addToast({
           type: 'success',
-          title: 'Bulk Campaign Created Successfully',
-          message: `Campaign "${campaignTitle}" initialized with ${res.recipients_count} pending recipients in Ready state.`,
+          title: startImmediately ? 'Bulk Campaign Started' : 'Bulk Campaign Prepared',
+          message: startImmediately
+            ? `Campaign "${campaignTitle}" started with ${res.recipients_count} recipients — dispatching at >=5s interval.`
+            : `Campaign "${campaignTitle}" saved with ${res.recipients_count} pending recipients. You can review/add/delete recipients before starting.`,
         });
+
+        if (startImmediately) {
+          void triggerImmediateQueueStep();
+          navigate(`/sending-queue?campaign=${encodeURIComponent(res.campaign_id)}`);
+        }
       } else {
         addToast({
           type: 'error',
@@ -499,11 +698,20 @@ export const BulkImportView: React.FC = () => {
       if (activeBatch?.id && activeBatch.status !== 'Committed' && !committedResult) {
         await ImportService.cancelImport(activeBatch.id);
       }
+      if (user?.id && activeBatch?.id) {
+        void IndexedDbDraftStore.removeDraft(user.id, `bulk_campaign_content_${activeBatch.id}`);
+      }
       localStorage.removeItem(STORAGE_ACTIVE_BATCH_KEY);
       setActiveBatch(null);
       setSelectedFile(null);
       setStagedRows([]);
       setCommittedResult(null);
+      setHasCustomEdits(false);
+      setDraftRestored(false);
+      setCampaignSubject('');
+      setCampaignHtml('');
+      setCampaignText('');
+      setCampaignBlocks([]);
       setCurrentStep(1);
       addToast({
         type: 'info',
@@ -680,18 +888,20 @@ export const BulkImportView: React.FC = () => {
             </div>
             <div>
               <span className="text-[#64748B] block text-[11px]">Campaign Status:</span>
-              <span className="px-2 py-0.5 rounded font-bold text-[10px] bg-emerald-100 text-emerald-800">
-                Ready (Prepared)
+              <span className={`px-2 py-0.5 rounded font-bold text-[10px] ${
+                committedResult.startedImmediately ? 'bg-blue-100 text-blue-800' : 'bg-emerald-100 text-emerald-800'
+              }`}>
+                {committedResult.startedImmediately ? 'Running (Queued)' : 'Ready (Prepared)'}
               </span>
             </div>
           </div>
 
-          <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg max-w-lg mx-auto text-amber-800 text-xs flex items-start gap-2 text-left">
-            <ShieldCheck size={16} className="shrink-0 mt-0.5 text-amber-600" />
+          <div className="p-3 bg-[#EBF3FC] border border-[#1456AD]/25 rounded-lg max-w-lg mx-auto text-[#172E58] text-xs flex items-start gap-2 text-left">
+            <ShieldCheck size={16} className="shrink-0 mt-0.5 text-[#1456AD]" />
             <div>
-              <strong>Strict Phase 6 Boundary Confirmation:</strong>
-              <p className="mt-0.5 text-[11px]">
-                No emails have been dispatched. The campaign and its recipients are safely staged in the database in the <code>Ready</code> state. Sending execution belongs to Phase 7.
+              <strong>Recipient Roster & Campaign Snapshot Persisted</strong>
+              <p className="mt-0.5 text-[11px] text-slate-700">
+                All {committedResult.recipients_count} imported recipients and your customized campaign subject &amp; HTML body are stored in PostgreSQL. Open the campaign in Sending Queue to add/remove recipients, inspect stored content, or launch sequential sending.
               </p>
             </div>
           </div>
@@ -707,11 +917,11 @@ export const BulkImportView: React.FC = () => {
             <Button
               variant="gold"
               size="md"
-              icon={<ArrowRight size={16} />}
-              onClick={() => navigateTo('sending-queue')}
+              icon={<Users size={16} />}
+              onClick={() => navigate(`/sending-queue?campaign=${encodeURIComponent(committedResult.campaign_id)}`)}
               className="font-bold"
             >
-              Open Sending Queue
+              Manage Recipients &amp; Queue
             </Button>
             <Button
               variant="primary"
@@ -1340,18 +1550,25 @@ export const BulkImportView: React.FC = () => {
         </Card>
       )}
 
-      {/* STEP 5: CAMPAIGN STAGING & TEMPLATE ATTACHMENT */}
+      {/* STEP 5: CAMPAIGN STAGING & MESSAGE EDITOR */}
       {!committedResult && currentStep === 5 && activeBatch && (
         <div className="space-y-6">
           <Card className="bg-[#172E58] text-white border-0 shadow-lg p-6">
             <div className="space-y-4">
-              <div>
-                <span className="text-xs font-semibold uppercase tracking-wider text-[#E7C27B] bg-[#C69A4C]/25 px-2.5 py-1 rounded border border-[#C69A4C]/40">
-                  Step 5 — Campaign Parameters
-                </span>
-                <h3 className="text-base font-bold text-white mt-2">
-                  Attach Email Template & Configure Campaign Title
-                </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="text-xs font-semibold uppercase tracking-wider text-[#E7C27B] bg-[#C69A4C]/25 px-2.5 py-1 rounded border border-[#C69A4C]/40">
+                    Step 5 — Edit Campaign Message &amp; Settings
+                  </span>
+                  <h3 className="text-base font-bold text-white mt-2">
+                    Customize Campaign Title, Subject &amp; Email Body
+                  </h3>
+                </div>
+                {draftRestored && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-500/20 border border-emerald-400/30 text-emerald-200 text-[11px] font-medium">
+                    <CheckCircle2 size={12} /> Local Draft Recovered
+                  </span>
+                )}
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
@@ -1367,21 +1584,33 @@ export const BulkImportView: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-300 mb-1 font-medium">Apply Email Template</label>
+                  <label className="block text-[11px] text-slate-300 mb-1 font-medium">Starting Template (Optional)</label>
                   <select
                     value={selectedTemplateId}
-                    onChange={(e) => setSelectedTemplateId(e.target.value)}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setSelectedTemplateId(nextId);
+                      if (nextId === 'custom') {
+                        setHasCustomEdits(true);
+                        if (!campaignSubject) setCampaignSubject('Official Update from SNPSUNEXUS');
+                        if (!campaignHtml) {
+                          const defaultHtml = '<p>Dear {{recipient_name}},</p><p>We are pleased to share this update with you.</p>';
+                          setCampaignHtml(defaultHtml);
+                          setCampaignBlocks(parseHtmlToBlocks(defaultHtml).blocks || []);
+                        }
+                      } else {
+                        const chosen = activeTemplates.find((t) => t.id === nextId) || null;
+                        if (chosen) applyTemplateToCampaignEditor(chosen);
+                      }
+                    }}
                     className="w-full bg-[#1F3C73] border border-white/20 rounded-lg px-3 py-2.5 text-white focus:outline-none focus:border-[#C69A4C]"
                   >
-                    {activeTemplates.length === 0 ? (
-                      <option value="">No active templates available in database</option>
-                    ) : (
-                      activeTemplates.map((tpl) => (
-                        <option key={tpl.id} value={tpl.id}>
-                          [{tpl.category}] {tpl.name} (v{tpl.version || 1})
-                        </option>
-                      ))
-                    )}
+                    <option value="custom">Custom Campaign Content (Start from Scratch)</option>
+                    {activeTemplates.map((tpl) => (
+                      <option key={tpl.id} value={tpl.id}>
+                        [{tpl.category}] {tpl.name} (v{tpl.version || 1})
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -1399,85 +1628,202 @@ export const BulkImportView: React.FC = () => {
             />
           )}
 
-          {/* Template Details & Subject Preview */}
-          {selectedTemplate && (
-            <Card>
-              <CardHeader
-                title={`Attached Template: ${selectedTemplate.name}`}
-                subtitle={`Version v${selectedTemplate.version || 1} • Category: ${selectedTemplate.category}`}
-              />
+          {/* Editable Subject, Body & Live Personalized Preview */}
+          <Card>
+            <CardHeader
+              title={
+                selectedTemplate
+                  ? `Campaign Message Editor (Based on ${selectedTemplate.name} v${selectedTemplate.version || 1})`
+                  : 'Custom Campaign Message Editor'
+              }
+              subtitle="Supports {{recipient_name}}, {{recipient_email}}, and {{campaign_name}} personalization"
+              action={
+                hasCustomEdits ? (
+                  <Badge variant="info" size="sm">Edited for This Campaign</Badge>
+                ) : (
+                  <Badge variant="neutral" size="sm">Template Default</Badge>
+                )
+              }
+            />
 
-              <div className="space-y-3 text-xs text-[#1E293B]">
-                {unavailableTemplatePlaceholders.length > 0 && (
-                  <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-amber-900 flex items-start gap-2.5">
-                    <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-600" />
-                    <div className="space-y-1">
-                      <strong className="block text-xs">
-                        Personalization Compatibility Warning
-                      </strong>
-                      <p className="text-[11px] text-amber-800 leading-relaxed">
-                        The selected template contains placeholder(s) not supplied by the two-column recipient import (<code>Full Name</code> &rarr; <code>{'{{recipient_name}}'}</code> and <code>Email Address</code> &rarr; <code>{'{{recipient_email}}'}</code>):
-                      </p>
-                      <div className="flex flex-wrap gap-1.5 pt-0.5">
-                        {unavailableTemplatePlaceholders.map((tok) => (
-                          <code
-                            key={tok}
-                            className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 font-mono text-[11px]"
-                          >
-                            {tok}
-                          </code>
-                        ))}
-                      </div>
-                      <p className="text-[11px] text-amber-800 pt-0.5">
-                        SNPSUNEXUS will not invent missing per-recipient fields or import Department/Role columns. Choose a simpler template or remove unused placeholders before sending.
-                      </p>
+            <div className="space-y-4 text-xs text-[#1E293B]">
+              {unavailableTemplatePlaceholders.length > 0 && (
+                <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-amber-900 flex items-start gap-2.5">
+                  <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-600" />
+                  <div className="space-y-1">
+                    <strong className="block text-xs">
+                      Personalization Compatibility Warning
+                    </strong>
+                    <p className="text-[11px] text-amber-800 leading-relaxed">
+                      The message contains placeholder(s) not supplied by the two-column recipient import (<code>Full Name</code> &rarr; <code>{'{{recipient_name}}'}</code> and <code>Email Address</code> &rarr; <code>{'{{recipient_email}}'}</code>):
+                    </p>
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {unavailableTemplatePlaceholders.map((tok) => (
+                        <code
+                          key={tok}
+                          className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 font-mono text-[11px]"
+                        >
+                          {tok}
+                        </code>
+                      ))}
                     </div>
                   </div>
-                )}
+                </div>
+              )}
 
-                <div className="p-3 bg-[#F8FAFC] rounded-lg border border-[#CBD5E1] space-y-1">
-                  <span className="text-[#64748B] font-semibold block text-[11px]">Subject Template:</span>
-                  <p className="font-mono text-[#172E58] font-medium">{selectedTemplate.subject}</p>
+              <div>
+                <label className="block text-[11px] text-[#64748B] font-semibold uppercase tracking-wider mb-1">
+                  Email Subject Line (Editable)
+                </label>
+                <Input
+                  value={campaignSubject}
+                  onChange={(e) => {
+                    setCampaignSubject(e.target.value);
+                    setHasCustomEdits(true);
+                  }}
+                  placeholder="Enter campaign email subject line..."
+                />
+              </div>
+
+              <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+                <div className="xl:col-span-7 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        variant={contentEditorMode === 'blocks' ? 'primary' : 'outline'}
+                        size="sm"
+                        icon={<Edit3 size={13} />}
+                        onClick={() => setContentEditorMode('blocks')}
+                      >
+                        Visual Blocks
+                      </Button>
+                      <Button
+                        variant={contentEditorMode === 'html' ? 'primary' : 'outline'}
+                        size="sm"
+                        icon={<FileCode2 size={13} />}
+                        onClick={() => setContentEditorMode('html')}
+                      >
+                        HTML Source
+                      </Button>
+                      <Button
+                        variant={contentEditorMode === 'text' ? 'primary' : 'outline'}
+                        size="sm"
+                        icon={<FileText size={13} />}
+                        onClick={() => setContentEditorMode('text')}
+                      >
+                        Plain Text
+                      </Button>
+                    </div>
+                    {selectedTemplate && hasCustomEdits && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => applyTemplateToCampaignEditor(selectedTemplate)}
+                        className="text-[11px] text-[#64748B]"
+                      >
+                        Reset to Template Default
+                      </Button>
+                    )}
+                  </div>
+
+                  {contentEditorMode === 'blocks' && (
+                    <div className="max-h-[460px] overflow-y-auto pr-1">
+                      <BlockBasedEditor
+                        blocks={campaignBlocks}
+                        onChange={(nextBlocks) => {
+                          setCampaignBlocks(nextBlocks);
+                          setCampaignHtml(
+                            renderBlocksToHtml(nextBlocks, {
+                              emailTitle: campaignTitle || campaignSubject || 'SNPSUNEXUS Notification',
+                            })
+                          );
+                          setCampaignText(renderBlocksToText(nextBlocks));
+                          setHasCustomEdits(true);
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {contentEditorMode === 'html' && (
+                    <textarea
+                      value={campaignHtml}
+                      onChange={(e) => {
+                        setCampaignHtml(e.target.value);
+                        setHasCustomEdits(true);
+                      }}
+                      rows={16}
+                      placeholder="<p>Dear {{recipient_name}},</p>..."
+                      className="w-full p-3 border border-[#CBD5E1] rounded-lg font-mono text-xs text-[#1E293B] bg-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#1456AD]/30"
+                    />
+                  )}
+
+                  {contentEditorMode === 'text' && (
+                    <textarea
+                      value={campaignText}
+                      onChange={(e) => {
+                        setCampaignText(e.target.value);
+                        setHasCustomEdits(true);
+                      }}
+                      rows={16}
+                      placeholder="Dear {{recipient_name}}, ..."
+                      className="w-full p-3 border border-[#CBD5E1] rounded-lg font-mono text-xs text-[#1E293B] bg-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#1456AD]/30"
+                    />
+                  )}
                 </div>
 
-                {selectedTemplate.html_content ? (
-                  <EmailPreviewFrame
-                    html={selectedTemplate.html_content}
-                    title="Bulk Campaign Attached Template Preview"
-                    minHeight={420}
-                    maxHeight={420}
-                    seamless
-                  />
-                ) : (
-                  <div className="p-4 bg-white rounded-lg border border-[#CBD5E1] max-h-60 overflow-y-auto font-mono text-xs text-slate-700 whitespace-pre-wrap">
-                    {selectedTemplate.text_content || selectedTemplate.contentPreview}
+                <div className="xl:col-span-5 space-y-2.5">
+                  <div className="p-2.5 bg-[#F8FAFC] rounded-lg border border-[#CBD5E1] space-y-1">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-[#64748B] flex items-center gap-1">
+                      <Eye size={12} className="text-[#1456AD]" /> Live Preview ({samplePreviewRecipient.name} &lt;{samplePreviewRecipient.email}&gt;)
+                    </span>
+                    <p className="text-xs font-semibold text-[#172E58] truncate">
+                      {livePersonalizedSubject || '(No subject entered)'}
+                    </p>
                   </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-[#CBD5E1]">
-                  <Button
-                    variant="outline"
-                    size="md"
-                    icon={<ArrowLeft size={16} />}
-                    onClick={() => setCurrentStep(4)}
-                  >
-                    Back to Recipient Review
-                  </Button>
-
-                  <Button
-                    variant="gold"
-                    size="lg"
-                    icon={<ArrowRight size={18} />}
-                    iconPosition="right"
-                    onClick={() => setIsConfirmationModalOpen(true)}
-                    className="font-bold shadow-md"
-                  >
-                    Final Review & Confirmation
-                  </Button>
+                  {livePersonalizedHtml ? (
+                    <EmailPreviewFrame
+                      html={livePersonalizedHtml}
+                      title="Bulk Campaign Live Personalized Preview"
+                      minHeight={420}
+                      maxHeight={420}
+                      seamless
+                    />
+                  ) : (
+                    <div className="p-4 bg-white rounded-lg border border-[#CBD5E1] max-h-60 overflow-y-auto font-mono text-xs text-slate-700 whitespace-pre-wrap">
+                      {personalizePreviewValue(
+                        campaignText || 'Enter message content on the left to preview.',
+                        samplePreviewRecipient.name,
+                        samplePreviewRecipient.email,
+                        campaignTitle
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
-            </Card>
-          )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-[#CBD5E1]">
+                <Button
+                  variant="outline"
+                  size="md"
+                  icon={<ArrowLeft size={16} />}
+                  onClick={() => setCurrentStep(4)}
+                >
+                  Back to Recipient Review
+                </Button>
+
+                <Button
+                  variant="gold"
+                  size="lg"
+                  icon={<ArrowRight size={18} />}
+                  iconPosition="right"
+                  onClick={() => setIsConfirmationModalOpen(true)}
+                  className="font-bold shadow-md"
+                >
+                  Final Review &amp; Launch Options
+                </Button>
+              </div>
+            </div>
+          </Card>
         </div>
       )}
 
@@ -1485,8 +1831,8 @@ export const BulkImportView: React.FC = () => {
       <Modal
         isOpen={isConfirmationModalOpen}
         onClose={() => !isCommitting && setIsConfirmationModalOpen(false)}
-        title="Final Review — Confirm Campaign Creation"
-        subtitle="Verify roster parameters before committing to the permanent database"
+        title="Final Review — Confirm Bulk Campaign"
+        subtitle="Verify recipient count, edited subject/body snapshot, ETA, and sending quota before saving"
         maxWidth="lg"
         footer={
           <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2 w-full">
@@ -1501,12 +1847,25 @@ export const BulkImportView: React.FC = () => {
             <Button
               variant="primary"
               size="md"
-              isLoading={isCommitting}
-              loadingText="Committing Campaign..."
-              onClick={handleConfirmCommit}
+              isLoading={isCommitting && commitActionMode === 'ready'}
+              loadingText="Saving Ready..."
+              disabled={isCommitting}
+              onClick={() => handleConfirmCommit(false)}
               className="font-bold bg-[#1456AD]"
             >
-              Confirm & Commit Campaign
+              Save as Ready (Manage First)
+            </Button>
+            <Button
+              variant="gold"
+              size="md"
+              icon={<Play size={15} />}
+              isLoading={isCommitting && commitActionMode === 'start'}
+              loadingText="Starting Queue..."
+              disabled={isCommitting}
+              onClick={() => handleConfirmCommit(true)}
+              className="font-bold"
+            >
+              Commit &amp; Start Bulk Mail
             </Button>
           </div>
         }
@@ -1518,30 +1877,43 @@ export const BulkImportView: React.FC = () => {
               <strong className="text-[#172E58]">{campaignTitle}</strong>
             </div>
             <div>
-              <span className="text-[#64748B] block text-[11px]">Selected Template:</span>
-              <strong className="text-[#1456AD]">
-                {selectedTemplate?.name} (v{selectedTemplate?.version || 1})
+              <span className="text-[#64748B] block text-[11px]">Final Email Subject:</span>
+              <strong className="text-[#1456AD] break-words">
+                {campaignSubject || selectedTemplate?.subject || '(Not set)'}
               </strong>
             </div>
             <div>
               <span className="text-[#64748B] block text-[11px]">Total Selected Recipients:</span>
               <strong className="text-emerald-700 text-sm">
-                {activeBatch?.selected_count} Verified Candidates
+                {activeBatch?.selected_count || 0} Verified Candidates
               </strong>
             </div>
             <div>
-              <span className="text-[#64748B] block text-[11px]">Excluded Invalid / Duplicates:</span>
-              <strong className="text-amber-700">
-                {(activeBatch?.duplicate_count || 0) + (activeBatch?.invalid_count || 0)} Suppressed Records
+              <span className="text-[#64748B] block text-[11px]">Estimated Sequential Duration:</span>
+              <strong className="text-[#172E58] inline-flex items-center gap-1">
+                <Clock size={12} className="text-[#C69A4C]" />
+                {formatBulkEta(activeBatch?.selected_count || 0)} (5s mandatory gap)
               </strong>
             </div>
           </div>
+
+          {(activeBatch?.selected_count || 0) >= 450 && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-amber-950 text-xs flex items-start gap-2">
+              <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-600" />
+              <div>
+                <strong className="block">Gmail Daily Sending Quota Advisory ({activeBatch?.selected_count} Recipients)</strong>
+                <p className="text-[11px] text-amber-900 mt-0.5">
+                  Standard personal Gmail accounts are capped near ~500 emails per rolling 24h window (Google Workspace: ~2,000). If the provider returns a daily limit error mid-campaign, the worker automatically pauses the campaign in <strong>Daily Sending Limit Reached</strong> state while preserving all remaining recipients safely as <code>Pending</code>.
+                </p>
+              </div>
+            </div>
+          )}
 
           {unavailableTemplatePlaceholders.length > 0 && (
             <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-amber-900 text-xs flex items-start gap-2">
               <AlertTriangle size={15} className="shrink-0 mt-0.5 text-amber-600" />
               <div>
-                <strong className="block">Template Uses Unavailable Placeholders</strong>
+                <strong className="block">Content Uses Unavailable Placeholders</strong>
                 <p className="text-[11px] text-amber-800 mt-0.5">
                   Missing from 2-column recipient import: <strong>{unavailableTemplatePlaceholders.join(', ')}</strong>. Imported recipients provide only Full Name and Email Address.
                 </p>
@@ -1552,12 +1924,12 @@ export const BulkImportView: React.FC = () => {
           <div className="space-y-2 p-3 bg-[#EBF3FC] border border-[#1456AD]/20 rounded-lg text-[#172E58] text-xs">
             <div className="flex items-center gap-2 font-bold text-[#1456AD]">
               <ShieldCheck size={16} />
-              <span>Immutable Snapshot & Transaction Guarantee</span>
+              <span>Snapshot &amp; Queue Persistence Guarantee</span>
             </div>
             <ul className="list-disc list-inside space-y-1 text-[11px] text-slate-700">
-              <li>A complete snapshot of template version v{selectedTemplate?.version || 1} will be captured into the campaign. Future template changes will not modify this campaign.</li>
-              <li>Selected recipients will be stored with status <code>pending</code>.</li>
-              <li>Campaign will be marked <code>ready</code> (prepared, but NOT sent).</li>
+              <li>Your customized subject, HTML body, and plain-text fallback are persisted into PostgreSQL and locked against accidental mutation once sending starts.</li>
+              <li><strong>Save as Ready</strong> lets you add/import more/remove recipients or edit content in Sending Queue before sending.</li>
+              <li><strong>Commit &amp; Start Bulk Mail</strong> immediately activates sequential 5-second background dispatch.</li>
             </ul>
           </div>
         </div>

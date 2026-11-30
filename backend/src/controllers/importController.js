@@ -381,13 +381,27 @@ export async function commitImport(req, res, next) {
       });
     }
 
-    const { campaignName, templateId, idempotencyKey } = bodyValidation.data;
+    const {
+      campaignName,
+      templateId,
+      idempotencyKey,
+      subject,
+      html_content,
+      text_content,
+      blocks,
+      startImmediately,
+    } = bodyValidation.data;
 
     const result = await importRepo.commitBatch(req.params.id, {
       campaignName,
       templateId,
       adminId: req.user?.id || null,
       idempotencyKey,
+      subject,
+      html_content,
+      text_content,
+      blocks,
+      startImmediately,
     });
 
     return res.status(201).json({
