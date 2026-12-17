@@ -7,6 +7,7 @@ export interface AttemptHistoryItem {
   started_at: string;
   completed_at?: string | null;
   smtp_message_id?: string | null;
+  smtp_duration_ms?: number | null;
   failure_reason?: string | null;
   worker_id?: string | null;
 }
@@ -24,6 +25,7 @@ export interface ActivityItem {
   sent_at?: string | null;
   created_at: string;
   smtp_message_id?: string | null;
+  smtp_duration_ms?: number | null;
   failure_reason?: string | null;
 }
 

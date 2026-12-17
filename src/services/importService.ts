@@ -353,4 +353,175 @@ export class ImportService {
       };
     }
   }
+
+  /**
+   * Add a single manual recipient row into an active staged import batch
+   */
+  public static async addManualRecipient(
+    batchId: string,
+    payload: { recipient_name: string; recipient_email: string }
+  ): Promise<{
+    success: boolean;
+    addedCount?: number;
+    skippedCount?: number;
+    rows?: ImportBatchRowRecord[];
+    batch?: ImportBatchRecord;
+    error?: string;
+    statusCode?: number;
+    errorCode?: string;
+  }> {
+    try {
+      const json = await fetchApiEnvelope<{
+        addedCount: number;
+        skippedCount?: number;
+        rows: ImportBatchRowRecord[];
+        batch: ImportBatchRecord;
+      }>(`/imports/${batchId}/rows`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      return {
+        success: true,
+        addedCount: json.data?.addedCount ?? 1,
+        skippedCount: json.data?.skippedCount ?? 0,
+        rows: json.data?.rows || [],
+        batch: json.data?.batch,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err.message,
+        statusCode: err.status,
+        errorCode: err.code,
+      };
+    }
+  }
+
+  /**
+   * Append additional recipients from a CSV, XLSX, or XLS file to an active staged import batch
+   */
+  public static async appendFileToBatch(
+    batchId: string,
+    file: File
+  ): Promise<{
+    success: boolean;
+    addedCount?: number;
+    skippedCount?: number;
+    rows?: ImportBatchRowRecord[];
+    batch?: ImportBatchRecord;
+    error?: string;
+    statusCode?: number;
+    errorCode?: string;
+  }> {
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const json = await fetchApiEnvelope<{
+        addedCount: number;
+        skippedCount?: number;
+        rows: ImportBatchRowRecord[];
+        batch: ImportBatchRecord;
+      }>(
+        `/imports/${batchId}/rows`,
+        {
+          method: 'POST',
+          body: formData,
+        },
+        false,
+        60000
+      );
+      return {
+        success: true,
+        addedCount: json.data?.addedCount ?? 0,
+        skippedCount: json.data?.skippedCount ?? 0,
+        rows: json.data?.rows || [],
+        batch: json.data?.batch,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err.message,
+        statusCode: err.status,
+        errorCode: err.code,
+      };
+    }
+  }
+
+  /**
+   * Edit an existing staged recipient row
+   */
+  public static async editBatchRow(
+    batchId: string,
+    rowId: string,
+    payload: { recipient_name: string; recipient_email: string }
+  ): Promise<{
+    success: boolean;
+    row?: ImportBatchRowRecord;
+    batch?: ImportBatchRecord;
+    error?: string;
+    statusCode?: number;
+    errorCode?: string;
+  }> {
+    try {
+      const json = await fetchApiEnvelope<{
+        row: ImportBatchRowRecord;
+        batch: ImportBatchRecord;
+      }>(`/imports/${batchId}/rows/${rowId}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      return {
+        success: true,
+        row: json.data?.row,
+        batch: json.data?.batch,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err.message,
+        statusCode: err.status,
+        errorCode: err.code,
+      };
+    }
+  }
+
+  /**
+   * Remove selected rows or clear all rows in a staged import batch
+   */
+  public static async removeBatchRows(
+    batchId: string,
+    payload: { rowIds?: string[]; clearAll?: boolean }
+  ): Promise<{
+    success: boolean;
+    deletedAll?: boolean;
+    deletedCount?: number;
+    batch?: ImportBatchRecord;
+    error?: string;
+    statusCode?: number;
+    errorCode?: string;
+  }> {
+    try {
+      const json = await fetchApiEnvelope<{
+        deletedAll: boolean;
+        deletedCount: number;
+        batch: ImportBatchRecord;
+      }>(`/imports/${batchId}/rows`, {
+        method: 'DELETE',
+        body: JSON.stringify(payload),
+      });
+      return {
+        success: true,
+        deletedAll: !!json.data?.deletedAll,
+        deletedCount: json.data?.deletedCount ?? 0,
+        batch: json.data?.batch,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err.message,
+        statusCode: err.status,
+        errorCode: err.code,
+      };
+    }
+  }
 }

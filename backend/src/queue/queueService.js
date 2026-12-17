@@ -358,6 +358,7 @@ export class QueueService {
         : 'api_auto',
       auto_dispatch_supported: true,
       background_worker_active: isDedicatedWorker,
+      is_persistent_worker: isDedicatedWorker,
       heartbeat_at: assignedWorkerId ? workerState?.heartbeat_at || null : null,
       seconds_since_heartbeat: secondsSinceHeartbeat,
       next_send_allowed_at: workerState?.next_send_allowed_at || null,
@@ -401,6 +402,14 @@ export class QueueService {
 
   async deleteOrCancelCampaignRecipients(campaignId, recipientIds, adminId) {
     return queueRepository.deleteOrCancelCampaignRecipients(campaignId, recipientIds, adminId);
+  }
+
+  async updateCampaignRecipient(campaignId, recipientId, payload) {
+    return queueRepository.updateCampaignRecipient(campaignId, recipientId, payload);
+  }
+
+  async retryFailedCampaignRecipients(campaignId, adminId) {
+    return queueRepository.retryFailedCampaignRecipients(campaignId, adminId);
   }
 
   async updateCampaignContent(campaignId, payload) {

@@ -5,7 +5,8 @@ export type NavigationSection =
   | 'sending-queue'
   | 'email-activity'
   | 'email-templates'
-  | 'reports';
+  | 'reports'
+  | 'settings';
 
 export type ActivityStatus = 'Pending' | 'Sending' | 'Sent' | 'Failed';
 

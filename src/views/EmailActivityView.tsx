@@ -262,11 +262,16 @@ export const EmailActivityView: React.FC = () => {
     if (exportingFormat !== null) return;
     setExportingFormat('xlsx');
     try {
-      await reportsService.downloadExcel();
+      await reportsService.downloadExcel({
+        search: searchQuery,
+        status: statusFilter,
+        campaign_type: campaignTypeFilter,
+        date_range: dateFilter,
+      });
       addToast({
         type: 'success',
         title: 'Excel Export Initiated',
-        message: 'Downloaded activity report (.xlsx).',
+        message: 'Downloaded activity report (.xlsx) matching active filters.',
       });
     } catch (err: any) {
       addToast({ type: 'error', title: 'Excel Export Failed', message: err.message });
@@ -439,7 +444,7 @@ export const EmailActivityView: React.FC = () => {
                 <th className="py-2.5 px-4 sm:px-5">Recipient</th>
                 <th className="py-2.5 px-3">Subject / Details</th>
                 <th className="py-2.5 px-3">Campaign / Type</th>
-                <th className="py-2.5 px-3">Attempts</th>
+                <th className="py-2.5 px-3">Attempts / SMTP</th>
                 <th className="py-2.5 px-3">Status</th>
                 <th className="py-2.5 px-3">Timestamp</th>
                 <th className="py-2.5 px-4 sm:px-5 text-right">Actions</th>
@@ -493,7 +498,10 @@ export const EmailActivityView: React.FC = () => {
                       </span>
                     </td>
                     <td className="py-3 px-3 font-mono text-[11px] text-[#64748B]">
-                      #{log.attempt_count || 1}
+                      <div>#{log.attempt_count || 1}</div>
+                      {typeof log.smtp_duration_ms === 'number' && (
+                        <div className="text-[10px] text-slate-400">{log.smtp_duration_ms}ms</div>
+                      )}
                     </td>
                     <td className="py-3 px-3">
                       {log.status === 'sent' && (
@@ -744,6 +752,11 @@ export const EmailActivityView: React.FC = () => {
                       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] text-[#64748B]">
                         <span>Started: {new Date(att.started_at).toLocaleTimeString()}</span>
                         <span>Completed: {att.completed_at ? new Date(att.completed_at).toLocaleTimeString() : 'In Flight'}</span>
+                        {typeof att.smtp_duration_ms === 'number' && (
+                          <span className="font-mono font-semibold text-[#172E58]">
+                            SMTP: {att.smtp_duration_ms}ms
+                          </span>
+                        )}
                         <span className="font-mono">Worker: {att.worker_id || 'system'}</span>
                       </div>
                       {att.failure_reason && (
@@ -762,7 +775,7 @@ export const EmailActivityView: React.FC = () => {
             </div>
 
             {/* Recorded Delivery Metadata */}
-            <div className="grid grid-cols-3 gap-3 text-center pt-1">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center pt-1">
               <div className="p-2 rounded-lg border border-slate-200 bg-slate-50">
                 <span className="text-[10px] font-semibold text-slate-600 uppercase block">Dispatch Type</span>
                 <span className="font-bold text-[#172E58] text-xs uppercase">
@@ -772,6 +785,12 @@ export const EmailActivityView: React.FC = () => {
               <div className="p-2 rounded-lg border border-slate-200 bg-slate-50">
                 <span className="text-[10px] font-semibold text-slate-600 uppercase block">Attempts Recorded</span>
                 <span className="font-bold text-[#172E58] text-xs">{selectedDetail.attempts?.length || selectedDetail.attempt_count || 0}</span>
+              </div>
+              <div className="p-2 rounded-lg border border-slate-200 bg-slate-50">
+                <span className="text-[10px] font-semibold text-slate-600 uppercase block">SMTP Latency</span>
+                <span className="font-bold text-[#172E58] text-xs font-mono">
+                  {typeof selectedDetail.smtp_duration_ms === 'number' ? `${selectedDetail.smtp_duration_ms} ms` : '—'}
+                </span>
               </div>
               <div className="p-2 rounded-lg border border-slate-200 bg-slate-50">
                 <span className="text-[10px] font-semibold text-slate-600 uppercase block">Dispatched At</span>

@@ -214,6 +214,39 @@ export async function deleteCampaignRecipientsHandler(req, res, next) {
   }
 }
 
+export async function updateCampaignRecipientHandler(req, res, next) {
+  try {
+    const { id, recipientId } = req.params;
+    const { recipient_name, recipient_email } = req.body || {};
+    const result = await queueService.updateCampaignRecipient(id, recipientId, {
+      recipient_name,
+      recipient_email,
+      adminId: req.user?.id || null,
+    });
+    res.json({
+      success: true,
+      message: 'Campaign recipient updated.',
+      data: result,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function retryFailedCampaignRecipientsHandler(req, res, next) {
+  try {
+    const { id } = req.params;
+    const result = await queueService.retryFailedCampaignRecipients(id, req.user?.id || null);
+    res.json({
+      success: true,
+      message: `${result.requeued_count} failed recipient(s) requeued for sequential dispatch.`,
+      data: result,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 export async function updateCampaignContentHandler(req, res, next) {
   try {
     const { id } = req.params;

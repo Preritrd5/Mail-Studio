@@ -31,9 +31,42 @@ export interface SystemStatusResponse {
   timestamp: string;
 }
 
+export interface SmtpDiagnosticResult {
+  checkedAt: string;
+  configAvailable: boolean;
+  senderAddress: string | null;
+  replyToAddress: string | null;
+  host: string;
+  port: number;
+  tlsStrict: boolean;
+  pooled: boolean;
+  connectionStatus: 'SMTP Connected' | 'Authentication Failed';
+  testEmailStatus: 'Test Email Accepted' | 'Test Email Failed' | 'Delivery Not Yet Verified';
+  deliveryNotice?: string;
+  connected: boolean;
+  authenticated: boolean;
+  messageId?: string | null;
+  smtpResponse?: string | null;
+  smtpDurationMs?: number | null;
+  error?: string | null;
+  note?: string;
+}
+
 export const systemService = {
   async getStatus(): Promise<SystemStatusResponse> {
     const res = await fetchApiEnvelope<SystemStatusResponse>('/system/status');
+    return res.data;
+  },
+
+  async runSmtpDiagnostics(payload?: {
+    sendTestEmail?: boolean;
+    testRecipientEmail?: string;
+    testRecipientName?: string;
+  }): Promise<SmtpDiagnosticResult> {
+    const res = await fetchApiEnvelope<SmtpDiagnosticResult>('/emails/diagnostics', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
     return res.data;
   },
 };

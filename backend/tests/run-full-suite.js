@@ -11,7 +11,8 @@ const testSuites = [
   { name: 'Production Data Hygiene, Fail-Closed DB & Zero Fallback Audit', file: 'backend/tests/audit-production-hygiene.test.js', count: 10 },
   { name: 'Production API Contract, Auth Session, Error & CORS Verification', file: 'backend/tests/production-api-verification.test.js', count: 14 },
   { name: 'Live Email Preview Synchronization & Shared Render Parity', file: 'backend/tests/live-preview-sync.test.js', count: 8 },
-  { name: 'Phase 11: Bulk Management, 591-Scale Performance, Quota & PWA', file: 'backend/tests/bulk-upgrade.test.js', count: 12 },
+  { name: 'Phase 11: Bulk Management, 591-Scale Performance, Quota & PWA', file: 'backend/tests/bulk-upgrade.test.js', count: 16 },
+  { name: 'Phase 12: End-to-End Express HTTP Audit Across All 7 Modules', file: 'backend/tests/http-e2e-audit.test.js', count: 10 },
 ];
 
 console.log('================================================================');

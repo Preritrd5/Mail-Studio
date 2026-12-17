@@ -23,33 +23,38 @@ const sectionMeta: Record<NavigationSection, { title: string; breadcrumb: string
   },
   compose: {
     title: 'Compose Email',
-    breadcrumb: 'Compose',
-    subtitle: 'Draft single or targeted communications with template support',
+    breadcrumb: 'Compose Email',
+    subtitle: 'Write, preview, and send an individual email',
   },
   'bulk-import': {
-    title: 'Bulk Recipient Import',
-    breadcrumb: 'Bulk Import',
-    subtitle: 'Parse, validate, and batch process recipient lists (CSV / XLSX)',
+    title: 'Bulk Email Campaign',
+    breadcrumb: 'Bulk Email',
+    subtitle: 'Import contacts, review recipients, edit content, and send bulk emails',
   },
   'sending-queue': {
     title: 'Sending Queue',
     breadcrumb: 'Sending Queue',
-    subtitle: 'Sequential dispatch engine monitoring and queue controls',
+    subtitle: 'Live sequential campaign progress, pause/resume controls, and recovery',
   },
   'email-activity': {
-    title: 'Email Activity',
-    breadcrumb: 'Email Activity',
-    subtitle: 'Audit ledger of sent, pending, and failed communications',
+    title: 'Email History',
+    breadcrumb: 'Email History',
+    subtitle: 'Delivery history, SMTP responses, latency, and safe retries',
   },
   'email-templates': {
     title: 'Email Templates',
     breadcrumb: 'Templates',
-    subtitle: 'Reusable template repository with dynamic variable tokens',
+    subtitle: 'Reusable SNPSUNEXUS templates with version history and live preview',
   },
   reports: {
     title: 'Reports & Analytics',
     breadcrumb: 'Reports',
-    subtitle: 'Performance reports, delivery breakdown, and data exports',
+    subtitle: 'Sending performance, campaign summaries, and CSV/Excel exports',
+  },
+  settings: {
+    title: 'Settings & Diagnostics',
+    breadcrumb: 'Settings',
+    subtitle: 'Gmail SMTP diagnostics, sending quota policy, worker status, and system health',
   },
 };
 

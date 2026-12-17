@@ -107,8 +107,13 @@ export const reportsService = {
     document.body.removeChild(a);
   },
 
-  async downloadExcel(signal?: AbortSignal): Promise<void> {
-    const blob = await fetchApiBlob('/reports/export/xlsx', { signal });
+  async downloadExcel(filters: Record<string, string> = {}, signal?: AbortSignal): Promise<void> {
+    const query = new URLSearchParams();
+    Object.entries(filters).forEach(([k, v]) => {
+      if (v && v !== 'all') query.append(k, v);
+    });
+    const qs = query.toString();
+    const blob = await fetchApiBlob(`/reports/export/xlsx${qs ? `?${qs}` : ''}`, { signal });
     const url = window.URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

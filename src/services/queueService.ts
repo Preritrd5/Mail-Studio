@@ -38,6 +38,7 @@ export interface WorkerHealth {
   dispatch_mode?: 'dedicated_worker' | 'serverless_auto' | 'api_auto';
   auto_dispatch_supported?: boolean;
   background_worker_active?: boolean;
+  is_persistent_worker?: boolean;
   heartbeat_at: string | null;
   seconds_since_heartbeat: number | null;
   next_send_allowed_at: string | null;
@@ -310,6 +311,31 @@ export const queueService = {
         method: 'DELETE',
         body: JSON.stringify({ recipientIds }),
       }
+    );
+    return res.data;
+  },
+
+  async updateCampaignRecipient(
+    campaignId: string,
+    recipientId: string,
+    payload: { recipient_name: string; recipient_email: string }
+  ): Promise<{ recipient: QueueRecipient; campaign: QueueCampaign }> {
+    const res = await fetchApiEnvelope<{ recipient: QueueRecipient; campaign: QueueCampaign }>(
+      `/queue/campaigns/${campaignId}/recipients/${recipientId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+    return res.data;
+  },
+
+  async retryFailedCampaignRecipients(
+    campaignId: string
+  ): Promise<{ requeued_count: number; campaign: QueueCampaign }> {
+    const res = await fetchApiEnvelope<{ requeued_count: number; campaign: QueueCampaign }>(
+      `/queue/campaigns/${campaignId}/retry-failed`,
+      { method: 'POST' }
     );
     return res.data;
   },

@@ -30,7 +30,10 @@ import {
   Play,
   Users,
   Eye,
-  Clock
+  Clock,
+  UserPlus,
+  Upload,
+  Send
 } from 'lucide-react';
 import { Card, CardHeader } from '../components/common/Card';
 import { Button } from '../components/common/Button';
@@ -142,6 +145,7 @@ export const BulkImportView: React.FC = () => {
   const { user, isLoading: isAuthLoading } = useAuth();
   const navigate = useNavigate();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const appendFileInputRef = useRef<HTMLInputElement>(null);
 
   // Active step (1 to 6)
   const [currentStep, setCurrentStep] = useState<number>(1);
@@ -188,7 +192,32 @@ export const BulkImportView: React.FC = () => {
   }>({ page: 1, limit: 20, total: 0, pages: 1 });
   const [statusFilter, setStatusFilter] = useState<'all' | ImportValidationStatus>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState<string>('');
   const [isUpdatingSelection, setIsUpdatingSelection] = useState<boolean>(false);
+  const [markedDeleteIds, setMarkedDeleteIds] = useState<string[]>([]);
+  const [isMutatingRows, setIsMutatingRows] = useState<boolean>(false);
+  const [isAppendingFile, setIsAppendingFile] = useState<boolean>(false);
+  const [recipientModal, setRecipientModal] = useState<{
+    isOpen: boolean;
+    mode: 'add' | 'edit';
+    rowId?: string;
+    name: string;
+    email: string;
+    error?: string;
+  }>({
+    isOpen: false,
+    mode: 'add',
+    name: '',
+    email: '',
+  });
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    isOpen: boolean;
+    mode: 'single' | 'selected' | 'clear';
+    row?: ImportBatchRowRecord;
+  }>({
+    isOpen: false,
+    mode: 'single',
+  });
 
   // Step 5: Campaign Staging Configuration & Editable Content
   const [campaignTitle, setCampaignTitle] = useState<string>('Recipient Notification Campaign');
@@ -402,10 +431,22 @@ export const BulkImportView: React.FC = () => {
   };
 
   useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearchQuery((prev) => {
+        if (prev !== searchQuery) {
+          setRowsPagination((p) => (p.page === 1 ? p : { ...p, page: 1 }));
+        }
+        return searchQuery;
+      });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
     if (activeBatch?.id && (currentStep === 4 || currentStep === 3)) {
-      fetchStagedRows(rowsPagination.page, statusFilter, searchQuery);
+      fetchStagedRows(rowsPagination.page, statusFilter, debouncedSearchQuery);
     }
-  }, [activeBatch?.id, currentStep, rowsPagination.page, statusFilter]);
+  }, [activeBatch?.id, currentStep, rowsPagination.page, statusFilter, debouncedSearchQuery]);
 
   // Step 1: Handle File Selection & Upload
   const handleFileChosen = (file: File) => {
@@ -603,6 +644,180 @@ export const BulkImportView: React.FC = () => {
     }
   };
 
+  // Step 4: Recipient Management Handlers (Add / Append CSV-XLSX / Edit / Remove Selected / Clear List)
+  const handleToggleMarkDelete = (rowId: string) => {
+    setMarkedDeleteIds((prev) =>
+      prev.includes(rowId) ? prev.filter((id) => id !== rowId) : [...prev, rowId]
+    );
+  };
+
+  const handleToggleMarkAllVisible = () => {
+    const visibleIds = stagedRows.map((r) => r.id);
+    if (visibleIds.length === 0) return;
+    const allMarked = visibleIds.every((id) => markedDeleteIds.includes(id));
+    if (allMarked) {
+      setMarkedDeleteIds((prev) => prev.filter((id) => !visibleIds.includes(id)));
+    } else {
+      setMarkedDeleteIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+    }
+  };
+
+  const openAddRecipientModal = () => {
+    setRecipientModal({
+      isOpen: true,
+      mode: 'add',
+      name: '',
+      email: '',
+      error: undefined,
+    });
+  };
+
+  const openEditRecipientModal = (row: ImportBatchRowRecord) => {
+    setRecipientModal({
+      isOpen: true,
+      mode: 'edit',
+      rowId: row.id,
+      name: row.recipient_name || '',
+      email: row.recipient_email || '',
+      error: undefined,
+    });
+  };
+
+  const handleSaveRecipientModal = async () => {
+    if (!activeBatch?.id || isMutatingRows) return;
+    const name = recipientModal.name.trim();
+    const email = recipientModal.email.trim().toLowerCase();
+
+    if (!name) {
+      setRecipientModal((prev) => ({ ...prev, error: 'Full Name is required.' }));
+      return;
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setRecipientModal((prev) => ({ ...prev, error: 'Enter a valid email address.' }));
+      return;
+    }
+
+    setIsMutatingRows(true);
+    try {
+      if (recipientModal.mode === 'add') {
+        const res = await ImportService.addManualRecipient(activeBatch.id, {
+          recipient_name: name,
+          recipient_email: email,
+        });
+        if (!res.success) {
+          setRecipientModal((prev) => ({ ...prev, error: res.error || 'Could not add recipient.' }));
+          return;
+        }
+        if (res.batch) setActiveBatch(res.batch);
+        await fetchStagedRows(1, statusFilter, debouncedSearchQuery);
+        setRowsPagination((p) => ({ ...p, page: 1 }));
+        setRecipientModal((prev) => ({ ...prev, isOpen: false }));
+        addToast({
+          type: 'success',
+          title: 'Recipient Added',
+          message: `${name} <${email}> added to the campaign list.`,
+        });
+      } else if (recipientModal.rowId) {
+        const res = await ImportService.editBatchRow(activeBatch.id, recipientModal.rowId, {
+          recipient_name: name,
+          recipient_email: email,
+        });
+        if (!res.success) {
+          setRecipientModal((prev) => ({ ...prev, error: res.error || 'Could not update recipient.' }));
+          return;
+        }
+        if (res.batch) setActiveBatch(res.batch);
+        await fetchStagedRows(rowsPagination.page, statusFilter, debouncedSearchQuery);
+        setRecipientModal((prev) => ({ ...prev, isOpen: false }));
+        addToast({
+          type: 'success',
+          title: 'Recipient Updated',
+          message: `Updated recipient details for ${name} <${email}>.`,
+        });
+      }
+    } finally {
+      setIsMutatingRows(false);
+    }
+  };
+
+  const handleAppendRecipientsFile = async (file: File) => {
+    if (!activeBatch?.id || isAppendingFile) return;
+    setIsAppendingFile(true);
+    try {
+      const res = await ImportService.appendFileToBatch(activeBatch.id, file);
+      if (!res.success) {
+        addToast({
+          type: 'error',
+          title: 'Import Recipients Failed',
+          message: res.error || 'Could not import additional recipients from spreadsheet.',
+        });
+        return;
+      }
+      if (res.batch) setActiveBatch(res.batch);
+      setMarkedDeleteIds([]);
+      await fetchStagedRows(1, statusFilter, debouncedSearchQuery);
+      setRowsPagination((p) => ({ ...p, page: 1 }));
+      addToast({
+        type: 'success',
+        title: 'Additional Recipients Imported',
+        message: `Added ${res.addedCount ?? 0} row(s) from ${file.name}.`,
+      });
+    } finally {
+      setIsAppendingFile(false);
+      if (appendFileInputRef.current) {
+        appendFileInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleConfirmDeleteAction = async () => {
+    if (!activeBatch?.id || isMutatingRows) return;
+    setIsMutatingRows(true);
+    try {
+      const payload =
+        deleteConfirm.mode === 'clear'
+          ? { clearAll: true }
+          : deleteConfirm.mode === 'selected'
+          ? { rowIds: markedDeleteIds }
+          : deleteConfirm.row
+          ? { rowIds: [deleteConfirm.row.id] }
+          : null;
+      if (!payload) return;
+
+      const res = await ImportService.removeBatchRows(activeBatch.id, payload);
+      if (!res.success) {
+        addToast({
+          type: 'error',
+          title: 'Delete Failed',
+          message: res.error || 'Could not remove recipients from the staged list.',
+        });
+        return;
+      }
+
+      if (res.batch) setActiveBatch(res.batch);
+      if (deleteConfirm.mode === 'clear') {
+        setMarkedDeleteIds([]);
+      } else if (deleteConfirm.mode === 'selected') {
+        setMarkedDeleteIds([]);
+      } else if (deleteConfirm.row) {
+        setMarkedDeleteIds((prev) => prev.filter((id) => id !== deleteConfirm.row?.id));
+      }
+
+      setDeleteConfirm({ isOpen: false, mode: 'single' });
+      await fetchStagedRows(1, statusFilter, debouncedSearchQuery);
+      setRowsPagination((p) => ({ ...p, page: 1 }));
+      addToast({
+        type: 'success',
+        title: res.deletedAll ? 'Recipient List Cleared' : 'Recipients Removed',
+        message: res.deletedAll
+          ? 'All staged recipients were cleared. You can add or import new recipients below.'
+          : `Removed ${res.deletedCount ?? 0} recipient record(s).`,
+      });
+    } finally {
+      setIsMutatingRows(false);
+    }
+  };
+
   // Step 6: Commit Campaign Creation (either as Ready or Save & Start Bulk Mail)
   const handleConfirmCommit = async (startImmediately = false) => {
     if (!activeBatch?.id) return;
@@ -735,16 +950,16 @@ export const BulkImportView: React.FC = () => {
 
   // Steps breadcrumb titles
   const stepsList = [
-    { number: 1, title: 'Upload' },
-    { number: 2, title: 'Configure Mapping' },
+    { number: 1, title: 'Import Recipients' },
+    { number: 2, title: 'Configure Columns' },
     { number: 3, title: 'Validation Summary' },
-    { number: 4, title: 'Review Recipients' },
-    { number: 5, title: 'Campaign Staging' },
+    { number: 4, title: 'Manage Recipients' },
+    { number: 5, title: 'Edit, Preview & Send' },
   ];
 
   return (
     <div className="space-y-6">
-      {/* Hidden File Input */}
+      {/* Hidden File Input (Initial Upload) */}
       <input
         ref={fileInputRef}
         type="file"
@@ -752,6 +967,18 @@ export const BulkImportView: React.FC = () => {
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
             handleFileChosen(e.target.files[0]);
+          }
+        }}
+        className="hidden"
+      />
+      {/* Hidden File Input (Append Recipients to Existing List) */}
+      <input
+        ref={appendFileInputRef}
+        type="file"
+        accept=".csv, .xlsx, .xls, text/csv, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.ms-excel"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            void handleAppendRecipientsFile(e.target.files[0]);
           }
         }}
         className="hidden"
@@ -1338,89 +1565,148 @@ export const BulkImportView: React.FC = () => {
       {/* STEP 4: RECIPIENT REVIEW TABLE */}
       {!committedResult && currentStep === 4 && activeBatch && (
         <Card>
-          <CardHeader
-            title="Staged Recipient Review Ledger"
-            subtitle={`Showing ${rowsPagination.total} records • ${activeBatch.selected_count} currently selected for campaign`}
-            action={
-              <div className="flex flex-wrap items-center gap-2">
-                {/* Status Filter Tabs */}
-                <div className="flex items-center gap-1 bg-[#F4F6FA] p-1 rounded-lg border border-[#CBD5E1]">
-                  <button
-                    onClick={() => { setStatusFilter('all'); setRowsPagination((p) => ({ ...p, page: 1 })); }}
-                    className={`px-2.5 py-1 rounded text-xs font-semibold transition-all cursor-pointer ${
-                      statusFilter === 'all' ? 'bg-white text-[#1456AD] shadow-xs' : 'text-[#64748B]'
-                    }`}
+            <CardHeader
+              title="Recipient Management & Review Ledger"
+              subtitle={`Total: ${activeBatch.total_rows} • Valid: ${activeBatch.valid_count} • Duplicates: ${activeBatch.duplicate_count} • Invalid: ${activeBatch.invalid_count} • Selected for send: ${activeBatch.selected_count}`}
+              action={
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={<UserPlus size={14} />}
+                    onClick={openAddRecipientModal}
+                    disabled={isMutatingRows || isAppendingFile}
                   >
-                    All ({activeBatch.total_rows})
-                  </button>
-                  <button
-                    onClick={() => { setStatusFilter('valid'); setRowsPagination((p) => ({ ...p, page: 1 })); }}
-                    className={`px-2.5 py-1 rounded text-xs font-semibold transition-all cursor-pointer ${
-                      statusFilter === 'valid' ? 'bg-white text-emerald-700 shadow-xs' : 'text-[#64748B]'
-                    }`}
+                    Add Recipient
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    icon={<Upload size={14} />}
+                    isLoading={isAppendingFile}
+                    loadingText="Importing..."
+                    onClick={() => appendFileInputRef.current?.click()}
+                    disabled={isMutatingRows}
                   >
-                    Valid ({activeBatch.valid_count})
-                  </button>
-                  {activeBatch.warning_count > 0 && (
-                    <button
-                      onClick={() => { setStatusFilter('warning'); setRowsPagination((p) => ({ ...p, page: 1 })); }}
-                      className={`px-2.5 py-1 rounded text-xs font-semibold transition-all cursor-pointer ${
-                        statusFilter === 'warning' ? 'bg-white text-blue-700 shadow-xs' : 'text-[#64748B]'
-                      }`}
+                    Import Recipients
+                  </Button>
+                  {markedDeleteIds.length > 0 && (
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      icon={<Trash2 size={14} />}
+                      onClick={() => setDeleteConfirm({ isOpen: true, mode: 'selected' })}
+                      disabled={isMutatingRows}
                     >
-                      Warnings ({activeBatch.warning_count})
-                    </button>
+                      Remove Selected ({markedDeleteIds.length})
+                    </Button>
                   )}
-                  <button
-                    onClick={() => { setStatusFilter('duplicate'); setRowsPagination((p) => ({ ...p, page: 1 })); }}
-                    className={`px-2.5 py-1 rounded text-xs font-semibold transition-all cursor-pointer ${
-                      statusFilter === 'duplicate' ? 'bg-white text-amber-700 shadow-xs' : 'text-[#64748B]'
-                    }`}
-                  >
-                    Duplicates ({activeBatch.duplicate_count})
-                  </button>
-                  <button
-                    onClick={() => { setStatusFilter('invalid'); setRowsPagination((p) => ({ ...p, page: 1 })); }}
-                    className={`px-2.5 py-1 rounded text-xs font-semibold transition-all cursor-pointer ${
-                      statusFilter === 'invalid' ? 'bg-white text-rose-700 shadow-xs' : 'text-[#64748B]'
-                    }`}
-                  >
-                    Invalid ({activeBatch.invalid_count})
-                  </button>
+                  {activeBatch.total_rows > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={<Trash2 size={14} />}
+                      onClick={() => setDeleteConfirm({ isOpen: true, mode: 'clear' })}
+                      disabled={isMutatingRows}
+                      className="text-rose-600 hover:bg-rose-50 hover:text-rose-700"
+                    >
+                      Clear Recipient List
+                    </Button>
+                  )}
                 </div>
+              }
+            />
 
-                {/* Search */}
-                <div className="w-full sm:w-56">
-                  <Input
-                    placeholder="Search ledger..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    leftIcon={<Search size={14} />}
-                  />
-                </div>
-              </div>
-            }
-          />
+          {/* Filters & Search Row */}
+          <div className="px-4 py-2.5 bg-white border-t border-[#CBD5E1] flex flex-wrap items-center justify-between gap-3">
+            {/* Status Filter Tabs */}
+            <div className="flex flex-wrap items-center gap-1 bg-[#F4F6FA] p-1 rounded-lg border border-[#CBD5E1]">
+              <button
+                onClick={() => { setStatusFilter('all'); setRowsPagination((p) => ({ ...p, page: 1 })); }}
+                className={`px-2.5 py-1 rounded text-xs font-semibold transition-all cursor-pointer ${
+                  statusFilter === 'all' ? 'bg-white text-[#1456AD] shadow-xs' : 'text-[#64748B]'
+                }`}
+              >
+                All ({activeBatch.total_rows})
+              </button>
+              <button
+                onClick={() => { setStatusFilter('valid'); setRowsPagination((p) => ({ ...p, page: 1 })); }}
+                className={`px-2.5 py-1 rounded text-xs font-semibold transition-all cursor-pointer ${
+                  statusFilter === 'valid' ? 'bg-white text-emerald-700 shadow-xs' : 'text-[#64748B]'
+                }`}
+              >
+                Valid ({activeBatch.valid_count})
+              </button>
+              {activeBatch.warning_count > 0 && (
+                <button
+                  onClick={() => { setStatusFilter('warning'); setRowsPagination((p) => ({ ...p, page: 1 })); }}
+                  className={`px-2.5 py-1 rounded text-xs font-semibold transition-all cursor-pointer ${
+                    statusFilter === 'warning' ? 'bg-white text-blue-700 shadow-xs' : 'text-[#64748B]'
+                  }`}
+                >
+                  Warnings ({activeBatch.warning_count})
+                </button>
+              )}
+              <button
+                onClick={() => { setStatusFilter('duplicate'); setRowsPagination((p) => ({ ...p, page: 1 })); }}
+                className={`px-2.5 py-1 rounded text-xs font-semibold transition-all cursor-pointer ${
+                  statusFilter === 'duplicate' ? 'bg-white text-amber-700 shadow-xs' : 'text-[#64748B]'
+                }`}
+              >
+                Duplicates ({activeBatch.duplicate_count})
+              </button>
+              <button
+                onClick={() => { setStatusFilter('invalid'); setRowsPagination((p) => ({ ...p, page: 1 })); }}
+                className={`px-2.5 py-1 rounded text-xs font-semibold transition-all cursor-pointer ${
+                  statusFilter === 'invalid' ? 'bg-white text-rose-700 shadow-xs' : 'text-[#64748B]'
+                }`}
+              >
+                Invalid ({activeBatch.invalid_count})
+              </button>
+            </div>
+
+            {/* Search Recipients */}
+            <div className="w-full sm:w-64">
+              <Input
+                placeholder="Search recipients by name or email..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                leftIcon={<Search size={14} />}
+              />
+            </div>
+          </div>
 
           {/* Table Actions Toolbar */}
           <div className="p-3 bg-[#F8FAFC] border-y border-[#CBD5E1] flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <button
                 onClick={() => handleToggleSelectAllOnPage(true)}
-                disabled={isUpdatingSelection}
-                className="text-[#1456AD] font-semibold hover:underline flex items-center gap-1 cursor-pointer"
+                disabled={isUpdatingSelection || stagedRows.length === 0}
+                className="text-[#1456AD] font-semibold hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-40"
               >
                 <CheckSquare size={13} />
-                Select All Eligible on Page
+                Include All on Page
               </button>
               <button
                 onClick={() => handleToggleSelectAllOnPage(false)}
-                disabled={isUpdatingSelection}
-                className="text-[#64748B] font-semibold hover:underline flex items-center gap-1 cursor-pointer"
+                disabled={isUpdatingSelection || stagedRows.length === 0}
+                className="text-[#64748B] font-semibold hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-40"
               >
                 <Square size={13} />
-                Deselect All on Page
+                Exclude All on Page
               </button>
+              {stagedRows.length > 0 && (
+                <button
+                  onClick={handleToggleMarkAllVisible}
+                  disabled={isMutatingRows}
+                  className="text-rose-600 font-semibold hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 size={13} />
+                  {stagedRows.every((r) => markedDeleteIds.includes(r.id))
+                    ? 'Unmark Page'
+                    : 'Mark Page for Removal'}
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-2">
@@ -1451,25 +1737,46 @@ export const BulkImportView: React.FC = () => {
             <table className="w-full text-left text-xs border-collapse">
               <thead>
                 <tr className="bg-[#F8FAFC] text-[#64748B] border-b border-[#CBD5E1] uppercase tracking-wider text-[10px]">
-                  <th className="py-2.5 px-3 w-10 text-center">Select</th>
+                  <th className="py-2.5 px-3 w-12 text-center" title="Include in campaign send">Send</th>
                   <th className="py-2.5 px-3 w-16">Row #</th>
                   <th className="py-2.5 px-3">Full Name</th>
                   <th className="py-2.5 px-3">Email Address</th>
                   <th className="py-2.5 px-3">Status</th>
                   <th className="py-2.5 px-3">Validation Details</th>
+                  <th className="py-2.5 px-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#CBD5E1]">
                 {isLoadingRows ? (
-                  <TableSkeleton rows={6} columns={6} asTableRows />
+                  <TableSkeleton rows={6} columns={7} asTableRows />
+                ) : stagedRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-10 px-4 text-center text-[#64748B]">
+                      <div className="max-w-sm mx-auto space-y-2">
+                        <p className="font-semibold text-[#172E58]">
+                          {debouncedSearchQuery || statusFilter !== 'all'
+                            ? 'No recipients match your current search or filter.'
+                            : 'Recipient list is currently empty.'}
+                        </p>
+                        <p className="text-[11px]">
+                          Use Add Recipient or Import Recipients above to stage contacts for this campaign.
+                        </p>
+                      </div>
+                    </td>
+                  </tr>
                 ) : (
                 stagedRows.map((row) => {
                   const isEligible = row.validation_status === 'valid' || row.validation_status === 'warning';
+                  const isMarkedForRemoval = markedDeleteIds.includes(row.id);
                   return (
                     <tr
                       key={row.id}
                       className={`transition-colors ${
-                        !row.is_selected || !isEligible ? 'bg-slate-50/60 opacity-75' : 'hover:bg-slate-50'
+                        isMarkedForRemoval
+                          ? 'bg-rose-50/60'
+                          : !row.is_selected || !isEligible
+                          ? 'bg-slate-50/60 opacity-75'
+                          : 'hover:bg-slate-50'
                       }`}
                     >
                       <td className="py-2.5 px-3 text-center">
@@ -1478,7 +1785,7 @@ export const BulkImportView: React.FC = () => {
                           checked={row.is_selected}
                           disabled={!isEligible || isUpdatingSelection}
                           onChange={() => handleToggleRowSelection(row)}
-                          aria-label={`Select ${row.recipient_name || row.recipient_email || `row ${row.row_number}`}`}
+                          aria-label={`Include ${row.recipient_name || row.recipient_email || `row ${row.row_number}`} in campaign`}
                           className="w-4 h-4 rounded border-[#CBD5E1] accent-[#1456AD] text-[#1456AD] transition-transform duration-100 checked:scale-105 snpsu-focus-ring cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
                         />
                       </td>
@@ -1518,6 +1825,36 @@ export const BulkImportView: React.FC = () => {
                           </span>
                         )}
                       </td>
+                      <td className="py-2.5 px-3">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={isMarkedForRemoval}
+                            onChange={() => handleToggleMarkDelete(row.id)}
+                            title="Select for batch removal"
+                            aria-label={`Select ${row.recipient_name || row.recipient_email || `row ${row.row_number}`} for removal`}
+                            className="w-3.5 h-3.5 rounded border-[#CBD5E1] accent-rose-600 cursor-pointer"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => openEditRecipientModal(row)}
+                            title="Edit recipient"
+                            aria-label={`Edit ${row.recipient_name || row.recipient_email || `row ${row.row_number}`}`}
+                            className="p-1.5 rounded-md text-[#1456AD] hover:bg-[#EBF3FC] transition-colors cursor-pointer"
+                          >
+                            <Edit3 size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteConfirm({ isOpen: true, mode: 'single', row })}
+                            title="Delete recipient"
+                            aria-label={`Delete ${row.recipient_name || row.recipient_email || `row ${row.row_number}`}`}
+                            className="p-1.5 rounded-md text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </td>
                     </tr>
                   );
                 })
@@ -1544,7 +1881,7 @@ export const BulkImportView: React.FC = () => {
               onClick={() => setCurrentStep(5)}
               className="font-bold"
             >
-              Proceed to Campaign Staging
+              Edit Subject &amp; Content
             </Button>
           </div>
         </Card>
@@ -1814,12 +2151,13 @@ export const BulkImportView: React.FC = () => {
                 <Button
                   variant="gold"
                   size="lg"
-                  icon={<ArrowRight size={18} />}
+                  icon={<Send size={17} />}
                   iconPosition="right"
                   onClick={() => setIsConfirmationModalOpen(true)}
                   className="font-bold shadow-md"
+                  data-testid="bulk-review-send-btn"
                 >
-                  Final Review &amp; Launch Options
+                  Preview &amp; Send Bulk Emails
                 </Button>
               </div>
             </div>
@@ -1831,9 +2169,10 @@ export const BulkImportView: React.FC = () => {
       <Modal
         isOpen={isConfirmationModalOpen}
         onClose={() => !isCommitting && setIsConfirmationModalOpen(false)}
-        title="Final Review — Confirm Bulk Campaign"
-        subtitle="Verify recipient count, edited subject/body snapshot, ETA, and sending quota before saving"
+        title="Confirm & Send Bulk Emails"
+        subtitle="Verify recipients, email subject, template snapshot, sending duration, and provider quota before sending"
         maxWidth="lg"
+        headerVariant="navy"
         footer={
           <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2 w-full">
             <Button
@@ -1853,19 +2192,20 @@ export const BulkImportView: React.FC = () => {
               onClick={() => handleConfirmCommit(false)}
               className="font-bold bg-[#1456AD]"
             >
-              Save as Ready (Manage First)
+              Save Campaign for Later
             </Button>
             <Button
               variant="gold"
               size="md"
-              icon={<Play size={15} />}
+              icon={<Send size={15} />}
               isLoading={isCommitting && commitActionMode === 'start'}
               loadingText="Starting Queue..."
               disabled={isCommitting}
               onClick={() => handleConfirmCommit(true)}
+              data-testid="bulk-send-emails-btn"
               className="font-bold"
             >
-              Commit &amp; Start Bulk Mail
+              Send Bulk Emails
             </Button>
           </div>
         }
@@ -1873,27 +2213,52 @@ export const BulkImportView: React.FC = () => {
         <div className="space-y-4 text-xs text-[#1E293B]">
           <div className="p-4 bg-[#F8FAFC] border border-[#CBD5E1] rounded-[10px] grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <span className="text-[#64748B] block text-[11px]">Campaign Title:</span>
+              <span className="text-[#64748B] block text-[11px]">Campaign Name:</span>
               <strong className="text-[#172E58]">{campaignTitle}</strong>
             </div>
             <div>
-              <span className="text-[#64748B] block text-[11px]">Final Email Subject:</span>
+              <span className="text-[#64748B] block text-[11px]">Email Subject:</span>
               <strong className="text-[#1456AD] break-words">
                 {campaignSubject || selectedTemplate?.subject || '(Not set)'}
               </strong>
             </div>
             <div>
-              <span className="text-[#64748B] block text-[11px]">Total Selected Recipients:</span>
-              <strong className="text-emerald-700 text-sm">
-                {activeBatch?.selected_count || 0} Verified Candidates
+              <span className="text-[#64748B] block text-[11px]">Selected Email Template:</span>
+              <strong className="text-[#172E58]">
+                {selectedTemplate
+                  ? `${selectedTemplate.name} (v${selectedTemplate.version || 1})`
+                  : 'Custom Edited Content'}
               </strong>
             </div>
             <div>
-              <span className="text-[#64748B] block text-[11px]">Estimated Sequential Duration:</span>
+              <span className="text-[#64748B] block text-[11px]">Estimated Sending Duration:</span>
               <strong className="text-[#172E58] inline-flex items-center gap-1">
                 <Clock size={12} className="text-[#C69A4C]" />
-                {formatBulkEta(activeBatch?.selected_count || 0)} (5s mandatory gap)
+                {formatBulkEta(activeBatch?.selected_count || 0)} (5s mandatory delay)
               </strong>
+            </div>
+            <div className="sm:col-span-2 grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-200">
+              <div className="p-2 rounded bg-white border border-slate-200">
+                <span className="text-[10px] text-[#64748B] block">Total Recipients</span>
+                <strong className="text-sm text-[#172E58]">{activeBatch?.total_rows || 0}</strong>
+              </div>
+              <div className="p-2 rounded bg-white border border-emerald-200">
+                <span className="text-[10px] text-emerald-700 block">Valid / Selected</span>
+                <strong className="text-sm text-emerald-700">
+                  {activeBatch?.valid_count || 0} / {activeBatch?.selected_count || 0}
+                </strong>
+              </div>
+              <div className="p-2 rounded bg-white border border-amber-200">
+                <span className="text-[10px] text-amber-700 block">Duplicates</span>
+                <strong className="text-sm text-amber-700">{activeBatch?.duplicate_count || 0}</strong>
+              </div>
+              <div className="p-2 rounded bg-white border border-rose-200">
+                <span className="text-[10px] text-rose-700 block">Invalid</span>
+                <strong className="text-sm text-rose-700">{activeBatch?.invalid_count || 0}</strong>
+              </div>
+            </div>
+            <div className="sm:col-span-2 pt-1 text-[11px] text-[#64748B]">
+              <strong>Applicable Provider Sending Quota:</strong> Standard Gmail (~500/rolling 24h) or Google Workspace (~2,000/rolling 24h). Auto-pauses cleanly on provider limit errors without marking remaining recipients failed.
             </div>
           </div>
 
@@ -1928,11 +2293,101 @@ export const BulkImportView: React.FC = () => {
             </div>
             <ul className="list-disc list-inside space-y-1 text-[11px] text-slate-700">
               <li>Your customized subject, HTML body, and plain-text fallback are persisted into PostgreSQL and locked against accidental mutation once sending starts.</li>
-              <li><strong>Save as Ready</strong> lets you add/import more/remove recipients or edit content in Sending Queue before sending.</li>
-              <li><strong>Commit &amp; Start Bulk Mail</strong> immediately activates sequential 5-second background dispatch.</li>
+              <li><strong>Save Campaign for Later</strong> lets you add, import, edit, or remove recipients in Sending Queue before sending starts.</li>
+              <li><strong>Send Bulk Emails</strong> immediately queues the campaign and runs sequential 5-second SMTP dispatch.</li>
             </ul>
           </div>
         </div>
+      </Modal>
+      {/* Add / Edit Staged Recipient Modal */}
+      <Modal
+        isOpen={recipientModal.isOpen}
+        onClose={() => !isMutatingRows && setRecipientModal((p) => ({ ...p, isOpen: false }))}
+        title={recipientModal.mode === 'add' ? 'Add Recipient' : 'Edit Recipient'}
+        subtitle="Manage recipient Full Name and Email Address before campaign staging"
+        maxWidth="md"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={isMutatingRows}
+              onClick={() => setRecipientModal((p) => ({ ...p, isOpen: false }))}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              isLoading={isMutatingRows}
+              onClick={handleSaveRecipientModal}
+            >
+              {recipientModal.mode === 'add' ? 'Add Recipient' : 'Save Changes'}
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          <Input
+            label="Full Name"
+            placeholder="e.g. Adarsh Kumar"
+            value={recipientModal.name}
+            onChange={(e) => setRecipientModal((p) => ({ ...p, name: e.target.value, error: undefined }))}
+          />
+          <Input
+            label="Email Address"
+            type="email"
+            placeholder="recipient@example.com"
+            value={recipientModal.email}
+            onChange={(e) => setRecipientModal((p) => ({ ...p, email: e.target.value, error: undefined }))}
+          />
+          {recipientModal.error && (
+            <p className="text-xs text-rose-600 font-medium">{recipientModal.error}</p>
+          )}
+        </div>
+      </Modal>
+
+      {/* Delete / Clear Recipients Confirmation Modal */}
+      <Modal
+        isOpen={deleteConfirm.isOpen}
+        onClose={() => !isMutatingRows && setDeleteConfirm((p) => ({ ...p, isOpen: false }))}
+        title={
+          deleteConfirm.mode === 'clear'
+            ? 'Clear Recipient List'
+            : deleteConfirm.mode === 'selected'
+            ? `Remove ${markedDeleteIds.length} Selected Recipients`
+            : 'Delete Recipient'
+        }
+        subtitle="Confirm recipient list modification before proceeding"
+        maxWidth="sm"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={isMutatingRows}
+              onClick={() => setDeleteConfirm((p) => ({ ...p, isOpen: false }))}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              isLoading={isMutatingRows}
+              onClick={handleConfirmDeleteAction}
+            >
+              {deleteConfirm.mode === 'clear' ? 'Clear All' : 'Confirm Delete'}
+            </Button>
+          </div>
+        }
+      >
+        <p className="text-xs text-[#1E293B] leading-relaxed">
+          {deleteConfirm.mode === 'clear'
+            ? `Remove all ${activeBatch?.total_rows || 0} recipients from this staged list? Your current import workspace will remain open so you can add or import new recipients.`
+            : deleteConfirm.mode === 'selected'
+            ? `Remove ${markedDeleteIds.length} selected recipient(s) from this staged campaign list?`
+            : `Remove "${deleteConfirm.row?.recipient_name || deleteConfirm.row?.recipient_email}" from this staged campaign list?`}
+        </p>
       </Modal>
     </div>
   );

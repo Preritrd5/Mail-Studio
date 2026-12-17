@@ -10,6 +10,7 @@ import {
   FileCode2,
   Unlink,
   Link2,
+  Wifi,
 } from 'lucide-react';
 import { Card, CardHeader } from '../components/common/Card';
 import { Button } from '../components/common/Button';
@@ -19,6 +20,7 @@ import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
 import { LoadingSpinner } from '../components/common/Loading';
 import { EmailPreviewFrame } from '../components/common/EmailPreviewFrame';
+import { SmtpDiagnosticsModal } from '../components/common/SmtpDiagnosticsModal';
 import { useApp } from '../context/AppContext';
 import { useAuth } from '../context/AuthContext';
 import { TemplateService } from '../services/templateService';
@@ -336,6 +338,8 @@ export const ComposeEmailView: React.FC = () => {
   }, [user]);
 
   const [isSending, setIsSending] = useState(false);
+  const [isConfirmSendOpen, setIsConfirmSendOpen] = useState(false);
+  const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
   const [isLiveSendNoticeOpen, setIsLiveSendNoticeOpen] = useState(false);
   const [lastSmtpResult, setLastSmtpResult] = useState<any>(null);
   const [errors, setErrors] = useState<{
@@ -711,6 +715,11 @@ export const ComposeEmailView: React.FC = () => {
       return;
     }
 
+    setIsConfirmSendOpen(true);
+  };
+
+  const handleConfirmSend = async () => {
+    setIsConfirmSendOpen(false);
     await performLiveSend();
   };
 
@@ -786,6 +795,17 @@ export const ComposeEmailView: React.FC = () => {
           <Button
             variant="outline"
             size="md"
+            icon={<Wifi size={14} />}
+            onClick={() => setIsDiagnosticsOpen(true)}
+            disabled={isSending}
+            className="cursor-pointer"
+          >
+            SMTP Diagnostics
+          </Button>
+
+          <Button
+            variant="outline"
+            size="md"
             icon={<RotateCcw size={14} />}
             onClick={handleReset}
             disabled={isSending}
@@ -799,11 +819,12 @@ export const ComposeEmailView: React.FC = () => {
             size="md"
             icon={<Send size={14} />}
             isLoading={isSending}
-            loadingText="Dispatching..."
+            loadingText="Sending..."
             onClick={handleSend}
+            data-testid="compose-send-email-btn"
             className="cursor-pointer font-semibold shadow-xs"
           >
-            Dispatch Email
+            Send Email
           </Button>
         </div>
       </div>
@@ -1113,6 +1134,83 @@ export const ComposeEmailView: React.FC = () => {
           </Card>
         </div>
       </div>
+
+      {/* Pre-Send Confirmation Modal */}
+      <Modal
+        isOpen={isConfirmSendOpen}
+        onClose={() => !isSending && setIsConfirmSendOpen(false)}
+        title="Confirm Email Transmission"
+        subtitle="Review recipient details and message summary before dispatching via Gmail SMTP"
+        maxWidth="md"
+        headerVariant="navy"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setIsConfirmSendOpen(false)}
+              disabled={isSending}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              icon={<Send size={14} />}
+              isLoading={isSending}
+              loadingText="Sending..."
+              onClick={handleConfirmSend}
+              data-testid="compose-confirm-send-btn"
+            >
+              Confirm & Send Email
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-3 text-xs text-[#1E293B]">
+          <div className="p-3 bg-[#F8FAFC] border border-[#CBD5E1] rounded-[10px] space-y-1.5">
+            <div className="flex justify-between gap-2">
+              <span className="text-[#64748B]">From:</span>
+              <span className="font-mono font-medium text-[#172E58]">
+                {smtpSenderEmail ? `SNPSUNEXUS <${smtpSenderEmail}>` : 'SNPSUNEXUS Gmail SMTP'}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[#64748B]">Recipient:</span>
+              <span className="font-semibold text-[#172E58] text-right">
+                {draft.recipientName.trim()} &lt;{draft.recipient.trim().toLowerCase()}&gt;
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[#64748B]">Subject:</span>
+              <span className="font-medium text-[#1E293B] text-right">
+                {renderedSubject.trim()}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[#64748B]">Format / Template:</span>
+              <span className="font-medium text-[#1E293B] text-right">
+                {draft.selectedTemplateName
+                  ? `${draft.selectedTemplateName} (v${draft.selectedTemplateVersion || 1})`
+                  : 'Custom Branded HTML + Text'}
+              </span>
+            </div>
+          </div>
+
+          <p className="text-[11px] text-[#64748B] leading-relaxed">
+            This transmits one live email through the backend Gmail SMTP service and logs the SMTP
+            acceptance result in Email Activity.
+          </p>
+        </div>
+      </Modal>
+
+      {/* SMTP Diagnostics Modal */}
+      <SmtpDiagnosticsModal
+        isOpen={isDiagnosticsOpen}
+        onClose={() => setIsDiagnosticsOpen(false)}
+        defaultTestEmail={user?.email || smtpSenderEmail || ''}
+        onToast={(type, title, message) => addToast({ type, title, message })}
+      />
 
       {/* Live Send Result Modal */}
       <Modal

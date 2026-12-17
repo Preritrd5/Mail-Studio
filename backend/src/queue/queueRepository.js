@@ -1135,6 +1135,163 @@ export class QueueRepository {
     return { recipient: inserted, campaign: updatedCampaign };
   }
 
+  /**
+   * Edits an eligible unsent ('pending' or 'failed') recipient's Full Name & Email Address.
+   * Refuses edits on already 'sent', 'sending', 'outcome_unknown', or 'cancelled' records.
+   */
+  async updateCampaignRecipient(campaignId, recipientId, { recipient_name, recipient_email, adminId }) {
+    const cleanName = String(recipient_name || '').trim();
+    const cleanEmail = String(recipient_email || '').trim().toLowerCase();
+
+    if (!cleanName || cleanName.length < 2) {
+      const err = new Error('Recipient Full Name is required (at least 2 characters).');
+      err.statusCode = 400;
+      err.code = 'INVALID_RECIPIENT_NAME';
+      throw err;
+    }
+    if (!EMAIL_SYNTAX_REGEX.test(cleanEmail)) {
+      const err = new Error('Please enter a valid recipient email address.');
+      err.statusCode = 400;
+      err.code = 'INVALID_RECIPIENT_EMAIL';
+      throw err;
+    }
+
+    const { data: rec, error: recErr } = await supabaseAdmin
+      .from('campaign_recipients')
+      .select('*')
+      .eq('campaign_id', campaignId)
+      .eq('id', recipientId)
+      .maybeSingle();
+
+    if (recErr) throw createDatabaseError('QueueRepository.updateCampaignRecipient.fetch', recErr);
+    if (!rec) {
+      const err = new Error('Recipient record not found in this campaign.');
+      err.statusCode = 404;
+      throw err;
+    }
+    if (!['pending', 'failed'].includes(rec.status)) {
+      const err = new Error(`Cannot edit recipient in "${rec.status}" status. Sent and uncertain audit records are preserved.`);
+      err.statusCode = 409;
+      err.code = 'RECIPIENT_EDIT_LOCKED';
+      throw err;
+    }
+
+    const { data: dup } = await supabaseAdmin
+      .from('campaign_recipients')
+      .select('id')
+      .eq('campaign_id', campaignId)
+      .ilike('recipient_email', cleanEmail)
+      .neq('id', recipientId)
+      .maybeSingle();
+
+    if (dup) {
+      const err = new Error(`Another recipient in this campaign already uses "${cleanEmail}".`);
+      err.statusCode = 409;
+      err.code = 'DUPLICATE_RECIPIENT';
+      throw err;
+    }
+
+    const { data: updatedRec, error: updErr } = await supabaseAdmin
+      .from('campaign_recipients')
+      .update({
+        recipient_name: cleanName,
+        recipient_email: cleanEmail,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', recipientId)
+      .eq('campaign_id', campaignId)
+      .select('*')
+      .single();
+
+    if (updErr) {
+      throw createDatabaseError('QueueRepository.updateCampaignRecipient.update', updErr);
+    }
+
+    await this.recordEvent(
+      campaignId,
+      recipientId,
+      'admin',
+      'recipient_updated',
+      { recipient_name: cleanName, recipient_email: cleanEmail, updated_by: adminId },
+      adminId
+    );
+
+    const updatedCampaign = await this.recalculateCampaignCounters(campaignId);
+    return { recipient: updatedRec, campaign: updatedCampaign };
+  }
+
+  /**
+   * Requeues all eligible explicitly 'failed' recipients in a campaign back to 'pending'
+   * without touching 'sent', 'outcome_unknown', or prior email_attempts audit rows.
+   */
+  async retryFailedCampaignRecipients(campaignId, adminId) {
+    const { data: camp, error: campErr } = await supabaseAdmin
+      .from('campaigns')
+      .select('*')
+      .eq('id', campaignId)
+      .maybeSingle();
+
+    if (campErr) throw createDatabaseError('QueueRepository.retryFailed.camp', campErr);
+    if (!camp) {
+      const err = new Error('Campaign not found.');
+      err.statusCode = 404;
+      throw err;
+    }
+    if (camp.status === 'cancelled') {
+      const err = new Error('Cannot retry recipients in a cancelled campaign.');
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const { data: failedRows, error: listErr } = await supabaseAdmin
+      .from('campaign_recipients')
+      .select('id')
+      .eq('campaign_id', campaignId)
+      .eq('status', 'failed');
+
+    if (listErr) throw createDatabaseError('QueueRepository.retryFailed.list', listErr);
+    const targetIds = (failedRows || []).map((r) => r.id);
+
+    if (targetIds.length === 0) {
+      return { requeued_count: 0, campaign: hydrateCampaignRecord(camp) };
+    }
+
+    const nowIso = new Date().toISOString();
+    const { error: updErr } = await supabaseAdmin
+      .from('campaign_recipients')
+      .update({
+        status: 'pending',
+        claimed_at: null,
+        claimed_by_worker: null,
+        failure_reason: null,
+        updated_at: nowIso,
+      })
+      .eq('campaign_id', campaignId)
+      .in('id', targetIds);
+
+    if (updErr) throw createDatabaseError('QueueRepository.retryFailed.update', updErr);
+
+    // Preserve running / paused / needs_review, or move completed / failed cleanly back to ready/queued
+    if (['completed', 'failed'].includes(camp.status)) {
+      await supabaseAdmin
+        .from('campaigns')
+        .update({ status: 'queued', completed_at: null })
+        .eq('id', campaignId);
+    }
+
+    const updatedCampaign = await this.recalculateCampaignCounters(campaignId);
+    await this.recordEvent(
+      campaignId,
+      null,
+      'admin',
+      'failed_recipients_requeued',
+      { requeued_count: targetIds.length, actor_id: adminId },
+      adminId
+    );
+
+    return { requeued_count: targetIds.length, campaign: updatedCampaign };
+  }
+
   async importRecipientsIntoCampaign(campaignId, rawRows, emailCol, nameCol, adminId) {
     const { data: camp, error: campErr } = await supabaseAdmin
       .from('campaigns')

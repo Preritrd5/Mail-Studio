@@ -7,6 +7,7 @@ import {
   Activity,
   FileCode2,
   BarChart3,
+  Settings,
   X,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
@@ -66,7 +67,7 @@ export const Sidebar: React.FC = () => {
     },
     {
       id: 'bulk-import' as NavigationSection,
-      label: 'Bulk Import',
+      label: 'Bulk Email',
       icon: UploadCloud,
       badge: undefined,
     },
@@ -78,21 +79,27 @@ export const Sidebar: React.FC = () => {
       badgeVariant: 'gold' as const,
     },
     {
-      id: 'email-activity' as NavigationSection,
-      label: 'Email Activity',
-      icon: Activity,
-      badge: undefined,
-    },
-    {
       id: 'email-templates' as NavigationSection,
       label: 'Email Templates',
       icon: FileCode2,
       badge: undefined,
     },
     {
+      id: 'email-activity' as NavigationSection,
+      label: 'Email History',
+      icon: Activity,
+      badge: undefined,
+    },
+    {
       id: 'reports' as NavigationSection,
       label: 'Reports',
       icon: BarChart3,
+      badge: undefined,
+    },
+    {
+      id: 'settings' as NavigationSection,
+      label: 'Settings',
+      icon: Settings,
       badge: undefined,
     },
   ];

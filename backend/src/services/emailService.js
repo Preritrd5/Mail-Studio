@@ -273,6 +273,7 @@ export async function executeSendIndividualEmail(rawPayload, user, admin = null)
         recipient_email: sanitized.recipient_email,
         recipient_name: sanitized.recipient_name,
         smtp_message_id: smtpResult.messageId,
+        smtp_duration_ms: smtpResult.smtpDurationMs ?? null,
         idempotency_key: sanitized.idempotency_key,
         mime_diagnostics: {
           ...renderDiagnostics,

@@ -6,10 +6,20 @@ import { setTestSupabaseClient } from '../src/config/supabase.js';
 import { createTestSupabaseClient } from './fixtures/inMemoryTestDb.js';
 import { queueRepository } from '../src/queue/queueRepository.js';
 import { queueService, substituteQueuePlaceholders } from '../src/queue/queueService.js';
-import { createBatch, saveBatchRows, commitBatch } from '../src/repositories/importRepository.js';
+import {
+  createBatch,
+  saveBatchRows,
+  commitBatch,
+  getBatchById,
+  getBatchRows,
+  addRowsToBatch,
+  updateBatchRow,
+  deleteBatchRows,
+} from '../src/repositories/importRepository.js';
 import { quotaService, classifySmtpError } from '../src/services/quotaService.js';
 import { executeSendIndividualEmail } from '../src/services/emailService.js';
-import { setSmtpTransporter } from '../src/services/smtpService.js';
+import { setSmtpTransporter, runSmtpDiagnostics } from '../src/services/smtpService.js';
+import { activityRepository } from '../src/repositories/activityRepository.js';
 import { WorkerLock } from '../src/queue/workerLock.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -544,6 +554,214 @@ await runTest('12. 42703 missing-column error triggers single fallback & caches 
     assert.equal(fallbackSelectCount, 7, 'All 7 polls should safely serve fallback count without repeating 42703');
   } finally {
     setTestSupabaseClient(testClient);
+  }
+});
+
+// =========================================================================
+// TEST 13: Batch Recipient Management (Add, Append, Edit, Delete, Clear)
+// =========================================================================
+await runTest('Staged Batch Add, Append, Edit, Remove Selected, Clear List', async () => {
+  const batch = await createBatch({
+    original_filename: 'manage-test.csv',
+    file_type: 'csv',
+    file_size_bytes: 256,
+    worksheet_name: 'CSV',
+    header_row: 1,
+    headers: ['Full Name', 'Email Address'],
+    ignored_columns: [],
+    mapping_config: { nameColumn: 'Full Name', emailColumn: 'Email Address' },
+    total_rows: 1,
+    valid_count: 1,
+    warning_count: 0,
+    duplicate_count: 0,
+    invalid_count: 0,
+    selected_count: 1,
+    status: 'Ready',
+    created_by: 'test-admin',
+  });
+
+  await saveBatchRows(batch.id, [
+    {
+      row_number: 1,
+      recipient_name: 'Initial Person',
+      recipient_email: 'initial@example.edu',
+      normalized_email: 'initial@example.edu',
+      raw_data: { 'Full Name': 'Initial Person', 'Email Address': 'initial@example.edu' },
+      normalized_data: { full_name: 'Initial Person', email: 'initial@example.edu' },
+      validation_status: 'valid',
+      validation_errors: [],
+      is_selected: true,
+    },
+  ]);
+
+  // Add manual + duplicate + invalid via addRowsToBatch
+  const added = await addRowsToBatch(batch.id, [
+    { recipient_name: 'Manual Add', recipient_email: 'manual@example.edu' },
+    { recipient_name: 'Dup Row', recipient_email: 'initial@example.edu' },
+    { recipient_name: 'Bad Email', recipient_email: 'not-an-email' },
+  ]);
+  assert.equal(added.addedCount, 3);
+  assert.equal(added.batch.total_rows, 4);
+  assert.equal(added.batch.valid_count, 2);
+  assert.equal(added.batch.duplicate_count, 1);
+  assert.equal(added.batch.invalid_count, 1);
+
+  // Edit invalid row into valid
+  const badRow = added.rows.find((r) => r.recipient_email === 'not-an-email');
+  assert.ok(badRow);
+  const edited = await updateBatchRow(batch.id, badRow.id, {
+    recipient_name: 'Fixed Person',
+    recipient_email: 'fixed@example.edu',
+  });
+  assert.equal(edited.row.validation_status, 'valid');
+  assert.equal(edited.batch.valid_count, 3);
+  assert.equal(edited.batch.invalid_count, 0);
+
+  // Remove duplicate row cleanly
+  const dupRow = added.rows.find((r) => r.validation_status === 'duplicate');
+  assert.ok(dupRow);
+  const removedSingle = await deleteBatchRows(batch.id, { rowIds: [dupRow.id] });
+  assert.equal(removedSingle.deletedCount, 1);
+  assert.equal(removedSingle.batch.total_rows, 3);
+  assert.equal(removedSingle.batch.duplicate_count, 0);
+
+  // Clear all rows while preserving batch
+  const cleared = await deleteBatchRows(batch.id, { clearAll: true });
+  assert.equal(cleared.deletedAll, true);
+  const batchAfterClear = await getBatchById(batch.id);
+  assert.equal(batchAfterClear.total_rows, 0);
+  assert.equal(batchAfterClear.selected_count, 0);
+  const rowsAfterClear = await getBatchRows(batch.id, { page: 1, limit: 20 });
+  assert.equal(rowsAfterClear.rows.length, 0);
+});
+
+// =========================================================================
+// TEST 14: Queue Recipient Edit & Retry Failed Duplicate Protection
+// =========================================================================
+await runTest('Queue Recipient Edit & Retry Failed Duplicate Protection', async () => {
+  const { campaign_id: campaignId } = await seedReadyBatchAndCommit({
+    fileName: 'retry-edit-test.csv',
+    recipients: [
+      { name: 'Pending User', email: 'pending-edit@example.edu' },
+      { name: 'Sent User', email: 'sent-keep@example.edu' },
+      { name: 'Failed User', email: 'failed-retry@example.edu' },
+      { name: 'Unknown User', email: 'unknown-keep@example.edu' },
+    ],
+    campaignName: 'Edit and Retry Safety Campaign',
+    idempotencyKey: `edit_retry_${Date.now()}`,
+  });
+
+  const recRows = testClient._store.campaign_recipients.filter((r) => r.campaign_id === campaignId);
+  const pendingRow = recRows.find((r) => r.recipient_email === 'pending-edit@example.edu');
+  const sentRow = recRows.find((r) => r.recipient_email === 'sent-keep@example.edu');
+  const failedRow = recRows.find((r) => r.recipient_email === 'failed-retry@example.edu');
+  const unknownRow = recRows.find((r) => r.recipient_email === 'unknown-keep@example.edu');
+
+  sentRow.status = 'sent';
+  sentRow.attempt_count = 1;
+  failedRow.status = 'failed';
+  failedRow.attempt_count = 1;
+  failedRow.failure_reason = '421 Temporary bounce';
+  unknownRow.status = 'outcome_unknown';
+  unknownRow.attempt_count = 1;
+
+  // Edit untried pending recipient succeeds
+  const editRes = await queueService.updateCampaignRecipient(campaignId, pendingRow.id, {
+    recipient_name: 'Edited Pending Name',
+    recipient_email: 'edited-pending@example.edu',
+  });
+  assert.equal(editRes.recipient.recipient_name, 'Edited Pending Name');
+  assert.equal(editRes.recipient.recipient_email, 'edited-pending@example.edu');
+
+  // Edit already-sent recipient is blocked
+  await assert.rejects(
+    queueService.updateCampaignRecipient(campaignId, sentRow.id, {
+      recipient_name: 'Illegal Edit',
+      recipient_email: 'illegal@example.edu',
+    }),
+    /cannot edit/i
+  );
+
+  // Retry failed re-queues ONLY explicit failed recipient, never sent or outcome_unknown
+  const retryRes = await queueService.retryFailedCampaignRecipients(campaignId);
+  assert.equal(retryRes.requeued_count, 1);
+  assert.equal(failedRow.status, 'pending');
+  assert.equal(failedRow.failure_reason, null);
+  assert.equal(sentRow.status, 'sent');
+  assert.equal(unknownRow.status, 'outcome_unknown');
+});
+
+// =========================================================================
+// TEST 15: Admin SMTP Diagnostics Honest Status Reporting
+// =========================================================================
+await runTest('Admin SMTP Diagnostics Connection, Auth Failure & Test Send Statuses', async () => {
+  // 1. Auth failure
+  setSmtpTransporter({
+    verify: async () => {
+      throw new Error('535 5.7.8 Username and Password not accepted');
+    },
+    sendMail: async () => ({ messageId: 'unused' }),
+  });
+  const authFail = await runSmtpDiagnostics({ sendTestEmail: false });
+  assert.equal(authFail.connectionStatus, 'Authentication Failed');
+  assert.equal(authFail.testEmailStatus, 'Delivery Not Yet Verified');
+  assert.equal(authFail.authenticated, false);
+
+  // 2. Verify only -> SMTP Connected + Delivery Not Yet Verified
+  setSmtpTransporter({
+    verify: async () => true,
+    sendMail: async () => ({ messageId: '<unused>' }),
+  });
+  const connOnly = await runSmtpDiagnostics({ sendTestEmail: false });
+  assert.equal(connOnly.connectionStatus, 'SMTP Connected');
+  assert.equal(connOnly.testEmailStatus, 'Delivery Not Yet Verified');
+  assert.equal(connOnly.authenticated, true);
+
+  // 3. Test send accepted
+  setSmtpTransporter({
+    verify: async () => true,
+    sendMail: async () => ({
+      messageId: '<diag-ok-1@snpsunexus.test>',
+      accepted: ['admin@snpsunexus.test'],
+      rejected: [],
+      response: '250 2.0.0 OK',
+    }),
+  });
+  const sendOk = await runSmtpDiagnostics({
+    sendTestEmail: true,
+    testRecipientEmail: 'admin@snpsunexus.test',
+    testRecipientName: 'Admin',
+  });
+  assert.equal(sendOk.connectionStatus, 'SMTP Connected');
+  assert.equal(sendOk.testEmailStatus, 'Test Email Accepted');
+  assert.ok(typeof sendOk.smtpDurationMs === 'number' && sendOk.smtpDurationMs >= 0);
+
+  // 4. Test send rejected
+  setSmtpTransporter({
+    verify: async () => true,
+    sendMail: async () => {
+      throw new Error('550 5.1.1 Mailbox unavailable');
+    },
+  });
+  const sendErr = await runSmtpDiagnostics({
+    sendTestEmail: true,
+    testRecipientEmail: 'missing@snpsunexus.test',
+  });
+  assert.equal(sendErr.connectionStatus, 'SMTP Connected');
+  assert.equal(sendErr.testEmailStatus, 'Test Email Failed');
+});
+
+// =========================================================================
+// TEST 16: Worker Persistence Flag & Activity Duration Field Exposure
+// =========================================================================
+await runTest('Honest is_persistent_worker Flag & Activity smtp_duration_ms Exposure', async () => {
+  const health = await queueService.getQueueHealth();
+  assert.equal(typeof health.is_persistent_worker, 'boolean');
+
+  const act = await activityRepository.getActivityList({ page: 1, limit: 10 });
+  assert.ok(Array.isArray(act.items));
+  if (act.items.length > 0) {
+    assert.ok('smtp_duration_ms' in act.items[0]);
   }
 });
 

@@ -20,13 +20,14 @@ export const apiRateLimiter = rateLimit({
   max: 1000, // Generous ceiling for UI navigation/filters across multi-hour campaign runs
   standardHeaders: true,
   legacyHeaders: false,
-  // Exempt read-only live queue polling, health, and session checks so monitoring long bulk runs never triggers HTTP 429
+  // Exempt read-only live queue polling, health, session checks, and DB-locked /queue/step dispatches
   skip: (req) =>
-    req.method === 'GET' &&
-    (req.path === '/health' ||
-      req.path === '/system/status' ||
-      req.path === '/auth/session' ||
-      req.path.startsWith('/queue')),
+    req.path === '/queue/step' ||
+    (req.method === 'GET' &&
+      (req.path === '/health' ||
+        req.path === '/system/status' ||
+        req.path === '/auth/session' ||
+        req.path.startsWith('/queue'))),
   message: (req) => ({
     success: false,
     error: {

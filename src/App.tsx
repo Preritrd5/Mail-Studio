@@ -21,6 +21,7 @@ import { SendingQueueView } from './views/SendingQueueView';
 import { EmailActivityView } from './views/EmailActivityView';
 import { EmailTemplatesView } from './views/EmailTemplatesView';
 import { ReportsView } from './views/ReportsView';
+import { SettingsView } from './views/SettingsView';
 
 function PreserveSearchHashRedirect({ to }: { to: string }) {
   const location = useLocation();
@@ -157,6 +158,8 @@ export function App() {
                 <Route path="/compose/*" element={<ComposeEmailView />} />
                 <Route path="/bulk-import" element={<BulkImportView />} />
                 <Route path="/bulk-import/*" element={<BulkImportView />} />
+                <Route path="/bulk-email" element={<BulkImportView />} />
+                <Route path="/bulk-email/*" element={<BulkImportView />} />
                 <Route path="/queue" element={<SendingQueueView />} />
                 <Route path="/queue/*" element={<SendingQueueView />} />
                 <Route path="/sending-queue" element={<SendingQueueView />} />
@@ -165,12 +168,18 @@ export function App() {
                 <Route path="/activity/*" element={<EmailActivityView />} />
                 <Route path="/email-activity" element={<EmailActivityView />} />
                 <Route path="/email-activity/*" element={<EmailActivityView />} />
+                <Route path="/history" element={<EmailActivityView />} />
+                <Route path="/history/*" element={<EmailActivityView />} />
                 <Route path="/templates" element={<EmailTemplatesView />} />
                 <Route path="/templates/*" element={<EmailTemplatesView />} />
                 <Route path="/email-templates" element={<EmailTemplatesView />} />
                 <Route path="/email-templates/*" element={<EmailTemplatesView />} />
                 <Route path="/reports" element={<ReportsView />} />
                 <Route path="/reports/*" element={<ReportsView />} />
+                <Route path="/settings" element={<SettingsView />} />
+                <Route path="/settings/*" element={<SettingsView />} />
+                <Route path="/admin-settings" element={<SettingsView />} />
+                <Route path="/admin-settings/*" element={<SettingsView />} />
               </Route>
 
               <Route path="*" element={<NotFoundView />} />

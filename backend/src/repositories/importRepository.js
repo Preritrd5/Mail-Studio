@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { supabaseAdmin, createDatabaseError } from '../config/supabase.js';
 import { getTemplateById } from './templateRepository.js';
 import { inspectPlaceholders } from '../services/placeholderRegistry.js';
+import { validateRecipientRow, normalizeEmail } from '../services/recipientValidator.js';
 
 // Two-field bulk import provides recipient_name and recipient_email, plus global system constants
 const BULK_IMPORT_AVAILABLE_TOKENS = new Set([
@@ -329,6 +330,256 @@ export async function updateRowSelections(batchId, { rowIds, isSelected, selectA
   }
 
   return { selectedCount, updatedCount: eligibleIdsToUpdate.length };
+}
+
+/**
+ * Recalculates import batch summary metrics from persisted staging rows.
+ */
+export async function recalculateBatchSummary(batchId) {
+  const { data: rows, error } = await supabaseAdmin
+    .from('import_batch_rows')
+    .select('id, validation_status, is_selected')
+    .eq('batch_id', batchId);
+
+  if (error) {
+    throw createDatabaseError('importRepository.recalculateBatchSummary.fetch', error);
+  }
+
+  const all = rows || [];
+  let validCount = 0;
+  let warningCount = 0;
+  let invalidCount = 0;
+  let duplicateCount = 0;
+  let selectedCount = 0;
+
+  for (const r of all) {
+    if (r.validation_status === 'valid') validCount++;
+    else if (r.validation_status === 'warning') warningCount++;
+    else if (r.validation_status === 'duplicate') duplicateCount++;
+    else if (r.validation_status === 'invalid') invalidCount++;
+
+    if (r.is_selected && (r.validation_status === 'valid' || r.validation_status === 'warning')) {
+      selectedCount++;
+    }
+  }
+
+  const nextStatus = all.length > 0 && selectedCount > 0 ? 'Ready' : 'Uploaded';
+  const { data: updatedBatch, error: updErr } = await supabaseAdmin
+    .from('import_batches')
+    .update({
+      total_rows: all.length,
+      valid_count: validCount,
+      warning_count: warningCount,
+      invalid_count: invalidCount,
+      duplicate_count: duplicateCount,
+      selected_count: selectedCount,
+      status: nextStatus,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', batchId)
+    .select('*')
+    .single();
+
+  if (updErr) {
+    throw createDatabaseError('importRepository.recalculateBatchSummary.update', updErr);
+  }
+
+  return {
+    ...updatedBatch,
+    headers: updatedBatch.mapping_config?.headers || [],
+    ignored_columns: updatedBatch.mapping_config?.ignored_columns || [],
+    ignored_columns_warning: updatedBatch.mapping_config?.ignored_columns_warning || null,
+  };
+}
+
+/**
+ * Adds one manual recipient or appends multiple recipients into an uncommitted batch.
+ */
+export async function addRowsToBatch(batchId, rawCandidates = []) {
+  const batch = await getBatchById(batchId);
+  if (!batch) {
+    const err = new Error('Import batch not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+  if (batch.status === 'Committed') {
+    const err = new Error('This batch is already committed. Add recipients inside the campaign in Sending Queue instead.');
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const { data: existingRows, error: exErr } = await supabaseAdmin
+    .from('import_batch_rows')
+    .select('row_number, normalized_email, recipient_email, validation_status')
+    .eq('batch_id', batchId);
+
+  if (exErr) {
+    throw createDatabaseError('importRepository.addRowsToBatch.existing', exErr);
+  }
+
+  const seenEmailsMap = new Map();
+  let maxRowNum = 0;
+  for (const r of existingRows || []) {
+    if ((r.row_number || 0) > maxRowNum) maxRowNum = r.row_number;
+    const norm = String(r.normalized_email || r.recipient_email || '').trim().toLowerCase();
+    if (norm && ['valid', 'warning'].includes(r.validation_status) && !seenEmailsMap.has(norm)) {
+      seenEmailsMap.set(norm, r.row_number);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const rowsToInsert = [];
+  for (const item of rawCandidates) {
+    maxRowNum += 1;
+    const candidateName = String(item.recipient_name ?? item.name ?? '').trim();
+    const candidateEmail = String(item.recipient_email ?? item.email ?? '').trim();
+    const validated = validateRecipientRow(
+      { 'Full Name': candidateName, 'Email Address': candidateEmail },
+      maxRowNum,
+      'Email Address',
+      'Full Name',
+      seenEmailsMap
+    );
+    rowsToInsert.push({
+      id: crypto.randomUUID(),
+      batch_id: batchId,
+      row_number: validated.row_number,
+      recipient_name: validated.recipient_name,
+      recipient_email: validated.recipient_email,
+      normalized_email: validated.normalized_email,
+      validation_status: validated.validation_status,
+      validation_errors: validated.validation_errors || [],
+      is_selected: validated.is_selected !== false,
+      raw_data: validated.raw_data || {},
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+  }
+
+  const CHUNK_SIZE = 500;
+  for (let i = 0; i < rowsToInsert.length; i += CHUNK_SIZE) {
+    const { error: insErr } = await supabaseAdmin
+      .from('import_batch_rows')
+      .insert(rowsToInsert.slice(i, i + CHUNK_SIZE));
+    if (insErr) {
+      throw createDatabaseError('importRepository.addRowsToBatch.insert', insErr);
+    }
+  }
+
+  const updatedBatch = await recalculateBatchSummary(batchId);
+  return {
+    addedCount: rowsToInsert.length,
+    rows: rowsToInsert,
+    batch: updatedBatch,
+  };
+}
+
+/**
+ * Edits a staged recipient's Full Name & Email Address and re-validates uniqueness inside the batch.
+ */
+export async function updateBatchRow(batchId, rowId, { recipient_name, recipient_email }) {
+  const batch = await getBatchById(batchId);
+  if (!batch) {
+    const err = new Error('Import batch not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+  if (batch.status === 'Committed') {
+    const err = new Error('This batch is already committed. Edit recipients inside Sending Queue instead.');
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const { data: allRows, error: exErr } = await supabaseAdmin
+    .from('import_batch_rows')
+    .select('id, row_number, normalized_email, validation_status')
+    .eq('batch_id', batchId);
+  if (exErr) {
+    throw createDatabaseError('importRepository.updateBatchRow.fetch', exErr);
+  }
+
+  const target = (allRows || []).find((r) => r.id === rowId);
+  if (!target) {
+    const err = new Error('Staged recipient row not found in this batch.');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const seenEmailsMap = new Map();
+  for (const r of allRows || []) {
+    if (r.id === rowId) continue;
+    if (r.normalized_email && ['valid', 'warning'].includes(r.validation_status) && !seenEmailsMap.has(r.normalized_email)) {
+      seenEmailsMap.set(r.normalized_email, r.row_number);
+    }
+  }
+
+  const cleanName = String(recipient_name || '').trim();
+  const cleanEmail = normalizeEmail(recipient_email || '');
+  const validated = validateRecipientRow(
+    { 'Full Name': cleanName, 'Email Address': cleanEmail },
+    target.row_number,
+    'Email Address',
+    'Full Name',
+    seenEmailsMap
+  );
+
+  const { data: updatedRow, error: updErr } = await supabaseAdmin
+    .from('import_batch_rows')
+    .update({
+      recipient_name: validated.recipient_name,
+      recipient_email: validated.recipient_email,
+      normalized_email: validated.normalized_email,
+      validation_status: validated.validation_status,
+      validation_errors: validated.validation_errors || [],
+      is_selected: validated.is_selected !== false,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('batch_id', batchId)
+    .eq('id', rowId)
+    .select('*')
+    .single();
+
+  if (updErr) {
+    throw createDatabaseError('importRepository.updateBatchRow.update', updErr);
+  }
+
+  const updatedBatch = await recalculateBatchSummary(batchId);
+  return { row: updatedRow, batch: updatedBatch };
+}
+
+/**
+ * Deletes specific staged row(s) or clears the entire staged recipient list for a batch.
+ */
+export async function deleteBatchRows(batchId, { rowIds = [], clearAll = false } = {}) {
+  const batch = await getBatchById(batchId);
+  if (!batch) {
+    const err = new Error('Import batch not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+  if (batch.status === 'Committed') {
+    const err = new Error('Cannot remove staged rows from an already committed batch.');
+    err.statusCode = 409;
+    throw err;
+  }
+
+  let query = supabaseAdmin.from('import_batch_rows').delete().eq('batch_id', batchId);
+  if (!clearAll) {
+    if (!Array.isArray(rowIds) || rowIds.length === 0) {
+      const err = new Error('Provide at least one row ID to remove, or set clearAll=true.');
+      err.statusCode = 400;
+      throw err;
+    }
+    query = query.in('id', rowIds);
+  }
+
+  const { error: delErr } = await query;
+  if (delErr) {
+    throw createDatabaseError('importRepository.deleteBatchRows.delete', delErr);
+  }
+
+  const updatedBatch = await recalculateBatchSummary(batchId);
+  return { deletedAll: Boolean(clearAll), deletedCount: clearAll ? batch.total_rows : rowIds.length, batch: updatedBatch };
 }
 
 /**

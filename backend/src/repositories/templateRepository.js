@@ -384,7 +384,7 @@ export async function permanentDeleteTemplate(id, userId) {
   if ((linkedCampaigns || []).length > 0) {
     const { error: detachErr } = await supabaseAdmin
       .from('campaigns')
-      .update({ template_id: null, updated_at: new Date().toISOString() })
+      .update({ template_id: null })
       .eq('template_id', normalizedId);
     if (detachErr) {
       throw createDatabaseError('permanentDeleteTemplate.detachCampaigns', detachErr);

@@ -62,6 +62,7 @@ export class ActivityRepository {
           attempt_number,
           status,
           smtp_message_id,
+          smtp_duration_ms,
           created_at
         )
       `,
@@ -152,6 +153,7 @@ export class ActivityRepository {
         campaign_type: item.campaigns?.campaign_type || 'individual',
         subject: item.campaigns?.subject || '—',
         smtp_message_id: latestAttempt?.smtp_message_id || null,
+        smtp_duration_ms: typeof latestAttempt?.smtp_duration_ms === 'number' ? latestAttempt.smtp_duration_ms : null,
       };
     });
 
@@ -386,6 +388,10 @@ export class ActivityRepository {
         started_at: new Date().toISOString(),
         completed_at: new Date().toISOString(),
         smtp_message_id: smtpMessageId,
+        smtp_duration_ms:
+          typeof sendRes.body?.data?.smtp_duration_ms === 'number'
+            ? sendRes.body.data.smtp_duration_ms
+            : null,
         worker_id: 'worker-individual',
       });
     }

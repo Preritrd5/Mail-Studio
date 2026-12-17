@@ -14,6 +14,8 @@ import {
   CheckCircle2,
   AlertTriangle,
   History,
+  Edit3,
+  RotateCcw,
 } from 'lucide-react';
 import { Card, CardHeader } from '../common/Card';
 import { Button } from '../common/Button';
@@ -73,6 +75,19 @@ export const CampaignRecipientsManager: React.FC<CampaignRecipientsManagerProps>
   // Delete Confirmation Modal
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  // Edit Recipient Modal
+  const [editTarget, setEditTarget] = useState<{
+    recipient: QueueRecipient;
+    name: string;
+    email: string;
+    error?: string;
+  } | null>(null);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+
+  // Retry Failed Confirmation Modal
+  const [isRetryFailedModalOpen, setIsRetryFailedModalOpen] = useState(false);
+  const [isRetryingFailed, setIsRetryingFailed] = useState(false);
 
   // Recipient Details & Attempt History Modal
   const [detailTarget, setDetailTarget] = useState<{
@@ -315,7 +330,18 @@ export const CampaignRecipientsManager: React.FC<CampaignRecipientsManagerProps>
               onClick={onStartBulkMail}
               className="font-bold"
             >
-              Bulk Mail / Start Campaign
+              Send Bulk Emails
+            </Button>
+          )}
+          {!isClosed && (campaign.failed_count || 0) > 0 && (
+            <Button
+              variant="outline"
+              size="sm"
+              icon={<RotateCcw size={14} />}
+              onClick={() => setIsRetryFailedModalOpen(true)}
+              className="text-amber-700 border-amber-300 hover:bg-amber-50"
+            >
+              Retry Failed ({campaign.failed_count})
             </Button>
           )}
         </div>
@@ -486,6 +512,22 @@ export const CampaignRecipientsManager: React.FC<CampaignRecipientsManagerProps>
                             className="text-[11px] font-bold"
                           >
                             Resolve
+                          </Button>
+                        )}
+                        {item.status === 'pending' && (item.attempt_count || 0) === 0 && !isClosed && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            icon={<Edit3 size={13} />}
+                            onClick={() =>
+                              setEditTarget({
+                                recipient: item,
+                                name: item.recipient_name,
+                                email: item.recipient_email,
+                              })
+                            }
+                          >
+                            Edit
                           </Button>
                         )}
                         <Button
@@ -686,6 +728,141 @@ export const CampaignRecipientsManager: React.FC<CampaignRecipientsManagerProps>
             </div>
           </div>
         )}
+      </Modal>
+
+      {/* Edit Recipient Modal */}
+      <Modal
+        isOpen={Boolean(editTarget)}
+        onClose={() => !isSavingEdit && setEditTarget(null)}
+        title="Edit Pending Recipient"
+        subtitle="Update recipient Full Name or Email Address before sending starts"
+        maxWidth="md"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <Button variant="outline" size="sm" disabled={isSavingEdit} onClick={() => setEditTarget(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              isLoading={isSavingEdit}
+              onClick={async () => {
+                if (!editTarget || isSavingEdit) return;
+                const name = editTarget.name.trim();
+                const email = editTarget.email.trim().toLowerCase();
+                if (!name) {
+                  setEditTarget((prev) => (prev ? { ...prev, error: 'Full Name is required.' } : null));
+                  return;
+                }
+                if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+                  setEditTarget((prev) => (prev ? { ...prev, error: 'Valid email address is required.' } : null));
+                  return;
+                }
+                setIsSavingEdit(true);
+                try {
+                  await queueService.updateCampaignRecipient(campaign.id, editTarget.recipient.id, {
+                    recipient_name: name,
+                    recipient_email: email,
+                  });
+                  addToast({
+                    type: 'success',
+                    title: 'Recipient Updated',
+                    message: `Updated ${name} <${email}>.`,
+                  });
+                  setEditTarget(null);
+                  await fetchRecipients();
+                  await onCampaignUpdated();
+                } catch (err: any) {
+                  setEditTarget((prev) =>
+                    prev ? { ...prev, error: err?.message || 'Could not update recipient.' } : null
+                  );
+                } finally {
+                  setIsSavingEdit(false);
+                }
+              }}
+            >
+              Save Changes
+            </Button>
+          </div>
+        }
+      >
+        {editTarget && (
+          <div className="space-y-3">
+            <Input
+              label="Full Name"
+              value={editTarget.name}
+              onChange={(e) =>
+                setEditTarget((prev) => (prev ? { ...prev, name: e.target.value, error: undefined } : null))
+              }
+            />
+            <Input
+              label="Email Address"
+              type="email"
+              value={editTarget.email}
+              onChange={(e) =>
+                setEditTarget((prev) => (prev ? { ...prev, email: e.target.value, error: undefined } : null))
+              }
+            />
+            {editTarget.error && <p className="text-xs text-rose-600 font-medium">{editTarget.error}</p>}
+          </div>
+        )}
+      </Modal>
+
+      {/* Retry Failed Recipients Confirmation Modal */}
+      <Modal
+        isOpen={isRetryFailedModalOpen}
+        onClose={() => !isRetryingFailed && setIsRetryFailedModalOpen(false)}
+        title="Retry Failed Recipients"
+        subtitle={`Re-queue ${campaign.failed_count || 0} explicit failed recipient(s) while preserving sent and outcome-unknown records`}
+        maxWidth="sm"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={isRetryingFailed}
+              onClick={() => setIsRetryFailedModalOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="gold"
+              size="sm"
+              icon={<RotateCcw size={14} />}
+              isLoading={isRetryingFailed}
+              onClick={async () => {
+                if (isRetryingFailed) return;
+                setIsRetryingFailed(true);
+                try {
+                  const res = await queueService.retryFailedCampaignRecipients(campaign.id);
+                  addToast({
+                    type: 'success',
+                    title: 'Failed Recipients Re-queued',
+                    message: `Re-queued ${res.requeued_count} explicit failure(s) for sequential retry.`,
+                  });
+                  setIsRetryFailedModalOpen(false);
+                  await fetchRecipients();
+                  await onCampaignUpdated();
+                } catch (err: any) {
+                  addToast({
+                    type: 'error',
+                    title: 'Retry Failed',
+                    message: err?.message || 'Could not re-queue failed recipients.',
+                  });
+                } finally {
+                  setIsRetryingFailed(false);
+                }
+              }}
+            >
+              Confirm Re-queue ({campaign.failed_count || 0})
+            </Button>
+          </div>
+        }
+      >
+        <p className="text-xs text-[#1E293B] leading-relaxed">
+          Only recipients marked explicitly as <strong>Failed</strong> will return to <code>Pending</code> status.
+          Accepted (<code>Sent</code>) and <code>Outcome Unknown</code> records remain untouched for duplicate protection.
+        </p>
       </Modal>
     </Card>
   );

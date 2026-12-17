@@ -20,7 +20,8 @@ import {
   Eye,
   Gauge,
   ShieldAlert,
-  WifiOff
+  WifiOff,
+  Wifi
 } from 'lucide-react';
 import { Card, CardHeader } from '../components/common/Card';
 import { Button } from '../components/common/Button';
@@ -28,6 +29,7 @@ import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
 import { LoadingSpinner, CardSkeleton, TableSkeleton, SyncStatusPill } from '../components/common/Loading';
 import { StateNotice, classifyApiError } from '../components/common/StateNotice';
+import { SmtpDiagnosticsModal } from '../components/common/SmtpDiagnosticsModal';
 import { CampaignRecipientsManager } from '../components/queue/CampaignRecipientsManager';
 import { CampaignContentModal } from '../components/queue/CampaignContentModal';
 import { useApp } from '../context/AppContext';
@@ -92,6 +94,7 @@ export const SendingQueueView: React.FC = () => {
   const [performance, setPerformance] = useState<CampaignPerformanceMetrics | null>(null);
   const [contentModalOpen, setContentModalOpen] = useState<boolean>(false);
   const [contentModalEditMode, setContentModalEditMode] = useState<boolean>(false);
+  const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState<boolean>(false);
   const [updatingQuotaPolicy, setUpdatingQuotaPolicy] = useState<boolean>(false);
   const [quotaCooldownSeconds, setQuotaCooldownSeconds] = useState<number>(0);
 
@@ -509,9 +512,9 @@ export const SendingQueueView: React.FC = () => {
           : countdownSeconds > 0
           ? 'Auto-Dispatch Active (5s Interval)'
           : 'Auto-Dispatch Running',
-        sub: worker?.background_worker_active
+        sub: worker?.is_persistent_worker
           ? `Dedicated background worker running every 5s (${pending} pending) — continues even if you close this tab.`
-          : `Automatically sending 1 recipient every 5s (${pending} pending) across pooled TLS transport.`,
+          : `Serverless auto-dispatching 1 recipient every 5s (${pending} pending). Keep an authenticated tab open or run a persistent worker.`,
         dotClass: 'bg-emerald-400 animate-pulse',
         statusColor: 'text-emerald-400',
         countdownText: isQueueStepInFlight
@@ -626,6 +629,16 @@ export const SendingQueueView: React.FC = () => {
             <Button
               variant="outline"
               size="sm"
+              icon={<Wifi size={14} />}
+              onClick={() => setIsDiagnosticsOpen(true)}
+              className="bg-white/15 enabled:hover:bg-white/25 text-white border-white/30 focus-visible:ring-[#C69A4C]"
+            >
+              SMTP Diagnostics
+            </Button>
+
+            <Button
+              variant="outline"
+              size="sm"
               isLoading={refreshing}
               loadingText="Syncing..."
               icon={<RefreshCw size={14} />}
@@ -637,6 +650,19 @@ export const SendingQueueView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Honest Persistent Worker vs Serverless Tab-Assisted Advisory */}
+      {syncStatus === 'synced' && worker && !worker.is_persistent_worker && (isRunning || isQueued || isAutoDispatching) && (
+        <div className="p-3.5 bg-blue-50/90 border border-blue-200 rounded-[12px] text-[#172E58] flex items-start gap-3 text-xs">
+          <Server size={18} className="text-[#1456AD] shrink-0 mt-0.5" />
+          <div>
+            <strong>Serverless Browser-Assisted Dispatch Mode:</strong>{' '}
+            No standalone always-on worker process (<code>npm run worker</code>) is currently reporting a heartbeat.
+            Keep an authenticated browser tab open on this workspace while sequential 5-second dispatch finishes, or
+            deploy the dedicated worker service for tab-closed background sending.
+          </div>
+        </div>
+      )}
 
       {/* Explicit Auth / DB / API Error Banner */}
       {syncStatus === 'auth_required' && (
@@ -654,7 +680,9 @@ export const SendingQueueView: React.FC = () => {
             <div>
               <h4 className="text-sm font-bold text-amber-900">Your Device Is Offline</h4>
               <p className="text-xs text-amber-800 mt-0.5">
-                Server-side campaign processing continues on the backend worker even while your device is offline.
+                {worker?.is_persistent_worker
+                  ? 'Persistent background worker is active — server-side campaign processing continues even while your device is offline.'
+                  : 'Connection lost. No dedicated persistent background worker heartbeat was confirmed; queue progress stays saved in PostgreSQL and will resume once reconnected.'}
               </p>
             </div>
           </div>
@@ -959,7 +987,7 @@ export const SendingQueueView: React.FC = () => {
                   disabled={actionLoading || pending === 0}
                   className="font-bold shadow-md"
                 >
-                  Start Sequential Send
+                  Start Sending Bulk Emails
                 </Button>
               ) : null}
 
@@ -1426,6 +1454,14 @@ export const SendingQueueView: React.FC = () => {
           }}
         />
       )}
+
+      {/* Gmail SMTP Diagnostics Modal */}
+      <SmtpDiagnosticsModal
+        isOpen={isDiagnosticsOpen}
+        onClose={() => setIsDiagnosticsOpen(false)}
+        defaultTestEmail={user?.email || quota?.sender_email || ''}
+        onToast={(type, title, message) => addToast({ type, title, message })}
+      />
     </div>
   );
 };

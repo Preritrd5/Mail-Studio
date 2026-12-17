@@ -446,6 +446,11 @@ class MockQueryBuilder {
     return this;
   }
 
+  neq(col, val) {
+    this.filters.push((r) => r[col] !== val);
+    return this;
+  }
+
   in(col, vals) {
     const set = new Set(vals || []);
     this.filters.push((r) => set.has(r[col]));

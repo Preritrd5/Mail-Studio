@@ -37,3 +37,8 @@ importRouter.post('/imports/:id/commit', importController.commitImport);
 
 // 7. Cancel uncommitted batch
 importRouter.post('/imports/:id/cancel', importController.cancelImport);
+
+// 8. Manage staged recipients directly (add manual / append spreadsheet / edit / delete / clear)
+importRouter.post('/imports/:id/rows', upload.single('file'), importController.addOrAppendRows);
+importRouter.patch('/imports/:id/rows/:rowId', importController.editBatchRow);
+importRouter.delete('/imports/:id/rows', importController.removeBatchRows);

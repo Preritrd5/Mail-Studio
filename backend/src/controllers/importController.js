@@ -451,3 +451,116 @@ export async function cancelImport(req, res, next) {
     next(error);
   }
 }
+
+/**
+ * Add an individual recipient or append a CSV/XLSX/XLS file into an uncommitted batch
+ */
+export async function addOrAppendRows(req, res, next) {
+  try {
+    const parseParam = uuidParamSchema.safeParse(req.params.id);
+    if (!parseParam.success) {
+      return res.status(400).json({
+        success: false,
+        error: { code: 'INVALID_ID', message: 'Batch ID must be a valid UUID.' },
+      });
+    }
+
+    let candidates = [];
+    if (req.file) {
+      const parsed = parseSpreadsheet(req.file.buffer, req.file.originalname, {
+        worksheet_name: req.body?.worksheet_name || null,
+        header_row: req.body?.header_row ? parseInt(req.body.header_row, 10) : 1,
+        email_column: req.body?.email_column || null,
+        name_column: req.body?.name_column || null,
+      });
+      const emailCol = parsed.mappingConfig.emailColumn;
+      const nameCol = parsed.mappingConfig.nameColumn;
+      if (!emailCol || !nameCol || emailCol === nameCol) {
+        return res.status(400).json({
+          success: false,
+          error: {
+            code: 'COLUMN_MAPPING_REQUIRED',
+            message: 'Uploaded file must contain recognizable Full Name and Email Address columns.',
+          },
+        });
+      }
+      candidates = parsed.rawRows.map((raw) => ({
+        recipient_name: raw[nameCol] ?? '',
+        recipient_email: raw[emailCol] ?? '',
+      }));
+    } else if (Array.isArray(req.body?.recipients)) {
+      candidates = req.body.recipients;
+    } else if (req.body?.recipient_email || req.body?.recipient_name) {
+      candidates = [{ recipient_name: req.body.recipient_name, recipient_email: req.body.recipient_email }];
+    } else {
+      return res.status(400).json({
+        success: false,
+        error: { code: 'VALIDATION_ERROR', message: 'Provide recipient name/email or upload a CSV/XLSX/XLS file.' },
+      });
+    }
+
+    const result = await importRepo.addRowsToBatch(req.params.id, candidates);
+    return res.status(200).json({
+      success: true,
+      message: `Added ${result.addedCount} recipient record(s) to batch.`,
+      data: result,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Edit a staged recipient row (Full Name & Email Address) and re-validate
+ */
+export async function editBatchRow(req, res, next) {
+  try {
+    const parseBatch = uuidParamSchema.safeParse(req.params.id);
+    const parseRow = uuidParamSchema.safeParse(req.params.rowId);
+    if (!parseBatch.success || !parseRow.success) {
+      return res.status(400).json({
+        success: false,
+        error: { code: 'INVALID_ID', message: 'Batch ID and Row ID must be valid UUIDs.' },
+      });
+    }
+
+    const { recipient_name, recipient_email } = req.body || {};
+    const result = await importRepo.updateBatchRow(req.params.id, req.params.rowId, {
+      recipient_name,
+      recipient_email,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Recipient record updated and re-validated.',
+      data: result,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Remove staged recipient row(s) or clear the entire recipient list
+ */
+export async function removeBatchRows(req, res, next) {
+  try {
+    const parseBatch = uuidParamSchema.safeParse(req.params.id);
+    if (!parseBatch.success) {
+      return res.status(400).json({
+        success: false,
+        error: { code: 'INVALID_ID', message: 'Batch ID must be a valid UUID.' },
+      });
+    }
+
+    const { rowIds = [], clearAll = false } = req.body || {};
+    const result = await importRepo.deleteBatchRows(req.params.id, { rowIds, clearAll });
+    return res.status(200).json({
+      success: true,
+      message: clearAll ? 'Cleared all staged recipients.' : `Removed ${result.deletedCount} recipient record(s).`,
+      data: result,
+    });
+  } catch (error) {
+    next(error);
+  }
+}

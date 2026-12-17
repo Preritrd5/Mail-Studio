@@ -315,7 +315,7 @@ export const DashboardView: React.FC = () => {
           </div>
           <div className="mt-3 flex items-center text-xs text-emerald-600 font-medium gap-1.5 whitespace-nowrap">
             <TrendingUp size={14} className="shrink-0" />
-            <span className="truncate">Confirmed deliveries</span>
+            <span className="truncate">Accepted by Gmail SMTP</span>
           </div>
         </Card>
 

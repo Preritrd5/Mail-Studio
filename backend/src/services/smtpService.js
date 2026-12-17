@@ -75,23 +75,142 @@ export function setSmtpTransporter(customTransporter) {
 export async function verifySmtpConnection() {
   const transporter = getSmtpTransporter();
   try {
-    const verified = await transporter.verify();
+    await transporter.verify();
     return {
       connected: true,
+      authenticated: true,
       host: 'smtp.gmail.com:465',
       secure: true,
       tlsStrict: true,
     };
   } catch (err) {
     console.error('[SMTP Service] Verification notice:', err.message);
+    const classified = classifySmtpError(err);
     return {
       connected: false,
+      authenticated: classified.category === 'auth_failure' ? false : false,
+      authFailed: classified.category === 'auth_failure',
       host: 'smtp.gmail.com:465',
       secure: true,
       tlsStrict: true,
       error: err.message,
+      errorCategory: classified.category,
     };
   }
+}
+
+/**
+ * Administrator-only SMTP diagnostic probe:
+ * 1. Config availability (`GMAIL_USER`, `GMAIL_APP_PASSWORD` - never returns secrets)
+ * 2. Live TLS handshake & authentication (`verify()`)
+ * 3. Optional test email submission ONLY to an explicitly specified admin-authorized inbox
+ * Never claims SMTP acceptance proves inbox placement.
+ */
+export async function runSmtpDiagnostics({
+  sendTestEmail = false,
+  testRecipientEmail = '',
+  testRecipientName = 'SNPSUNEXUS Administrator',
+} = {}) {
+  const checkedAt = new Date().toISOString();
+  const hasGmailUser = Boolean(config.gmailUser);
+  const hasAppPassword = Boolean(config.gmailAppPassword);
+
+  if (!hasGmailUser || !hasAppPassword) {
+    return {
+      checkedAt,
+      configAvailable: false,
+      senderAddress: config.gmailUser || null,
+      replyToAddress: config.replyToEmail || config.gmailUser || null,
+      host: 'smtp.gmail.com',
+      port: 465,
+      tlsStrict: true,
+      pooled: true,
+      connectionStatus: 'Authentication Failed',
+      testEmailStatus: 'Delivery Not Yet Verified',
+      connected: false,
+      authenticated: false,
+      error: 'Missing GMAIL_USER or GMAIL_APP_PASSWORD server environment variables.',
+    };
+  }
+
+  const conn = await verifySmtpConnection();
+  const connectionStatus = conn.connected ? 'SMTP Connected' : 'Authentication Failed';
+
+  if (!conn.connected || !sendTestEmail) {
+    return {
+      checkedAt,
+      configAvailable: true,
+      senderAddress: config.gmailUser,
+      replyToAddress: config.replyToEmail || config.gmailUser,
+      host: 'smtp.gmail.com',
+      port: 465,
+      tlsStrict: true,
+      pooled: true,
+      connectionStatus,
+      testEmailStatus: 'Delivery Not Yet Verified',
+      connected: conn.connected,
+      authenticated: conn.connected,
+      error: conn.error || null,
+      note: conn.connected
+        ? 'SMTP authentication succeeded. Send a diagnostic test email to an authorized inbox to confirm transmission.'
+        : 'Fix Gmail App Password / SMTP connectivity before attempting campaign dispatches.',
+    };
+  }
+
+  const cleanTarget = String(testRecipientEmail || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanTarget)) {
+    const err = new Error('Provide a valid administrator-authorized test recipient email address.');
+    err.statusCode = 400;
+    err.code = 'INVALID_TEST_RECIPIENT';
+    throw err;
+  }
+
+  const smtpRes = await sendEmailViaSmtp({
+    to: cleanTarget,
+    toName: testRecipientName,
+    subject: `SNPSUNEXUS SMTP Diagnostic Test (${new Date().toISOString()})`,
+    html: `<p>Hello <strong>${testRecipientName.replace(/[<>&]/g, '')}</strong>,</p><p>This is an administrator-authorized SMTP diagnostic transmission from SNPSUNEXUS Mail Studio.</p><p>Server Timestamp: ${checkedAt}</p>`,
+    text: `Hello ${testRecipientName},\n\nThis is an administrator-authorized SMTP diagnostic transmission from SNPSUNEXUS Mail Studio.\nServer Timestamp: ${checkedAt}`,
+  });
+
+  if (smtpRes.outcomeType === 'sent') {
+    return {
+      checkedAt,
+      configAvailable: true,
+      senderAddress: config.gmailUser,
+      replyToAddress: config.replyToEmail || config.gmailUser,
+      host: 'smtp.gmail.com',
+      port: 465,
+      tlsStrict: true,
+      pooled: true,
+      connectionStatus: 'SMTP Connected',
+      testEmailStatus: 'Test Email Accepted',
+      deliveryNotice: 'Delivery Not Yet Verified — Gmail SMTP accepted the message for relay; check destination inbox manually.',
+      connected: true,
+      authenticated: true,
+      messageId: smtpRes.messageId,
+      smtpResponse: smtpRes.response,
+      smtpDurationMs: smtpRes.smtpDurationMs,
+      error: null,
+    };
+  }
+
+  return {
+    checkedAt,
+    configAvailable: true,
+    senderAddress: config.gmailUser,
+    replyToAddress: config.replyToEmail || config.gmailUser,
+    host: 'smtp.gmail.com',
+    port: 465,
+    tlsStrict: true,
+    pooled: true,
+    connectionStatus: smtpRes.errorCategory === 'auth_failure' ? 'Authentication Failed' : 'SMTP Connected',
+    testEmailStatus: 'Test Email Failed',
+    connected: smtpRes.errorCategory !== 'auth_failure',
+    authenticated: smtpRes.errorCategory !== 'auth_failure',
+    smtpDurationMs: smtpRes.smtpDurationMs ?? null,
+    error: smtpRes.failureReason || 'SMTP rejected diagnostic test email.',
+  };
 }
 
 const PUBLIC_LOGO_URL = `${config.publicAssetBaseUrl}/assets/snpsunexus-logo.png`;
@@ -160,6 +279,7 @@ export async function sendEmailViaSmtp({ to, toName, subject, html, text }) {
 
   const mailOptions = {
     from: `"${config.senderName}" <${config.gmailUser}>`,
+    ...(config.replyToEmail ? { replyTo: config.replyToEmail } : {}),
     to: `"${toName.replace(/["\r\n]/g, '')}" <${to}>`,
     subject: subject,
     ...(text ? { text } : {}),

@@ -93,6 +93,7 @@ export const config = Object.freeze({
   supabaseSecretKey,
   gmailUser,
   gmailAppPassword,
+  replyToEmail: cleanEnv(process.env.SMTP_REPLY_TO, gmailUser),
   missingBackendVars: Object.freeze(missingBackendVars),
   senderName: 'SNPSUNEXUS',
 });

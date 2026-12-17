@@ -23,8 +23,8 @@ export const APP_ROUTES: RouteDefinition[] = [
   {
     section: 'bulk-import',
     path: '/bulk-import',
-    aliases: [],
-    label: 'Bulk Import',
+    aliases: ['/bulk-email'],
+    label: 'Bulk Email',
   },
   {
     section: 'sending-queue',
@@ -35,8 +35,8 @@ export const APP_ROUTES: RouteDefinition[] = [
   {
     section: 'email-activity',
     path: '/activity',
-    aliases: ['/email-activity'],
-    label: 'Email Activity',
+    aliases: ['/email-activity', '/history'],
+    label: 'Email History',
   },
   {
     section: 'email-templates',
@@ -50,6 +50,12 @@ export const APP_ROUTES: RouteDefinition[] = [
     aliases: [],
     label: 'Reports',
   },
+  {
+    section: 'settings',
+    path: '/settings',
+    aliases: ['/admin-settings'],
+    label: 'Settings',
+  },
 ];
 
 export const SECTION_TO_PATH: Record<NavigationSection, string> = {
@@ -60,6 +66,7 @@ export const SECTION_TO_PATH: Record<NavigationSection, string> = {
   'email-activity': '/activity',
   'email-templates': '/templates',
   reports: '/reports',
+  settings: '/settings',
 };
 
 /**

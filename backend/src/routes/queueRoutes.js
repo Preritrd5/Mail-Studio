@@ -13,6 +13,8 @@ import {
   addCampaignRecipientHandler,
   importCampaignRecipientsHandler,
   deleteCampaignRecipientsHandler,
+  updateCampaignRecipientHandler,
+  retryFailedCampaignRecipientsHandler,
   updateCampaignContentHandler,
   previewCampaignContentHandler,
   cloneCampaignRevisionHandler,
@@ -52,7 +54,9 @@ queueRouter.get('/queue/campaigns/:id/recipients', listCampaignRecipientsHandler
 queueRouter.get('/queue/campaigns/:id/recipients/:recipientId', getRecipientDetailsHandler);
 queueRouter.post('/queue/campaigns/:id/recipients', addCampaignRecipientHandler);
 queueRouter.post('/queue/campaigns/:id/recipients/import', uploadMore.single('file'), importCampaignRecipientsHandler);
+queueRouter.patch('/queue/campaigns/:id/recipients/:recipientId', updateCampaignRecipientHandler);
 queueRouter.delete('/queue/campaigns/:id/recipients', deleteCampaignRecipientsHandler);
+queueRouter.post('/queue/campaigns/:id/retry-failed', retryFailedCampaignRecipientsHandler);
 
 // Editable Campaign Content & Snapshot Revision endpoints
 queueRouter.patch('/queue/campaigns/:id/content', updateCampaignContentHandler);
